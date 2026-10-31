@@ -1,0 +1,13 @@
+[workspace]
+members = ["crates/stream-protocol", "crates/stream-host", "crates/stream-desktop"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

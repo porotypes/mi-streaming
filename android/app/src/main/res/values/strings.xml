@@ -1,0 +1,3 @@
+<resources>
+    <string name="connected_status">%1$s\n确定键查看统计 · 返回键断开</string>
+</resources>

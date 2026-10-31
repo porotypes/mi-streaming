@@ -1,0 +1,19 @@
+# Third-party components
+
+The source code in this repository is MIT licensed. Rust dependencies retain their own licenses; see Cargo.lock and each crate's license metadata. Android uses platform APIs and the Android Gradle build toolchain.
+
+FFmpeg is a separate executable, downloaded by scripts/setup-ffmpeg.ps1 from the Gyan Windows builds site, pinned to 9.0.2 with SHA256 verification. That essentials build is GPL and includes third-party libraries. Its complete package (including LICENSE and README files) is retained under tools/ffmpeg. It is not included in the source repository. Refer to https://www.gyan.dev/ffmpeg/builds/ and https://ffmpeg.org/legal.html for the build details and licensing. Preserve the notices and fulfill the applicable source distribution requirements if redistributing that binary.
+
+The Android debug APK is for local testing and uses the Android SDK development signing key. Production distribution should use your own release signing configuration.
+
+The desktop interface uses React, Radix Primitives, Tailwind CSS, class-variance-authority, clsx, tailwind-merge and Lucide icons, with editable shadcn/ui component source. See desktop-ui/package-lock.json for exact dependencies. Build assets are embedded locally; no CDN is used at runtime. These dependencies retain their own notices: most are MIT, Lucide is ISC, and class-variance-authority 0.7.1 is Apache-2.0. The build script collects the dependency license files for the portable package under tools/ui-licenses.
+
+The Rust desktop window uses Tao and Wry with Microsoft Edge WebView2 on Windows. Tao/Wry and their transitive dependencies retain their own licenses; the exact versions and Windows dependency license files are recorded in Cargo.lock and tools/rust-licenses/manifest.json. The single-file edition bundles the complete Microsoft WebView2 Fixed Version Runtime, obtained directly from Microsoft and verified by a pinned cabinet SHA256 and Microsoft executable signature. Its license, distribution/privacy notice and source provenance are preserved in tools/webview2/MICROSOFT-WEBVIEW2-LICENSE.html, DISTRIBUTION-NOTICE.txt and distribution-source.json. Microsoft retains its rights in this component; the accompanying Microsoft terms and protections apply to end users. Microsoft Defender SmartScreen retains its default configuration and may send information about the user and software use to Microsoft; see https://privacy.microsoft.com/privacystatement. Fixed Runtime updates ship with new application builds. The optional legacy directory-only package still uses an installed WebView2 Runtime.
+
+The single-file launcher is MIT-licensed project code built against the .NET Framework included with Windows 10/11. No separate .NET installer is bundled. The Rust desktop/host executables statically link their MSVC runtime, avoiding an additional VC++ runtime installation.
+
+The official shadcn/ui source notice and registry provenance are included in desktop-ui/SHADCN-LICENSE and desktop-ui/SHADCN.md; the portable package preserves both under tools/ui-licenses/shadcn-ui.
+
+Three published WebView2 Rust binding crates omit their repository-root MIT notice: webview2-com 0.39.1, webview2-com-macros 0.8.1, and webview2-com-sys 0.39.1. Their official upstream LICENSE files are preserved in scripts/third-party-licenses with the exact Git commit from each crate's .cargo_vcs_info.json and a SHA256 hash. The collector verifies package/version, declared license, repository, VCS commit/path and notice hash before copying these files and provenance into tools/rust-licenses.
+
+The portable package also includes the ADB subset of Android SDK Platform-Tools copied from the local SDK. Required Windows DLLs, NOTICE.txt, source.properties and a hash manifest are preserved under tools/adb. See the Android Open Source Project and the included NOTICE for individual component licenses; these files are not covered by this repository's MIT license.

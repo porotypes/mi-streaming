@@ -1,0 +1,48 @@
+plugins { id 'com.android.application' }
+
+android {
+    namespace 'dev.mistream.tv'
+    compileSdk 35
+    buildToolsVersion '35.0.0'
+    defaultConfig {
+        applicationId 'dev.mistream.tv'
+        minSdk 29
+        targetSdk 35
+        versionCode 1
+        versionName '0.1.0'
+    }
+    buildTypes { release { minifyEnabled false } }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+}
+
+// Pure Java protocol tests run without an emulator or additional test libraries.
+tasks.register('protocolTest', JavaExec) {
+    dependsOn 'compileProtocolTest'
+    classpath = files(layout.buildDirectory.dir('protocol-test'))
+    mainClass = 'dev.mistream.tv.ProtocolTest'
+}
+tasks.register('compileProtocolTest', JavaCompile) {
+    source = files('src/main/java/dev/mistream/tv/Wire.java', 'src/main/java/dev/mistream/tv/VideoAssembler.java', 'src/main/java/dev/mistream/tv/VideoPacketStats.java', 'src/main/java/dev/mistream/tv/AudioJitter.java', 'src/main/java/dev/mistream/tv/Provisioning.java', 'src/test/java/dev/mistream/tv/ProtocolTest.java')
+    classpath = files()
+    destinationDirectory = layout.buildDirectory.dir('protocol-test')
+    options.encoding = 'UTF-8'
+    sourceCompatibility = '17'
+    targetCompatibility = '17'
+}
+
+// Standalone AudioTrack test double: deliberately outside Android source sets,
+// so android.* fixtures can never replace platform classes in the APK.
+tasks.register('audioPlayerTest', JavaExec) {
+    dependsOn 'compileAudioPlayerTest'
+    classpath = files(layout.buildDirectory.dir('audio-player-test'))
+    mainClass = 'dev.mistream.tv.AudioPlayerCheck'
+}
+tasks.register('compileAudioPlayerTest', JavaCompile) {
+    source = files('src/main/java/dev/mistream/tv/AudioPlayer.java',
+            fileTree('../audio-test/src') { include '**/*.java' })
+    classpath = files()
+    destinationDirectory = layout.buildDirectory.dir('audio-player-test')
+    options.encoding = 'UTF-8'
+    sourceCompatibility = '17'
+    targetCompatibility = '17'
+}

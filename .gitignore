@@ -1,0 +1,14 @@
+/target/
+/tools/
+/artifacts/
+/.mi-streaming/
+android/.gradle/
+android/local.properties
+android/**/build/
+*.log
+.idea/
+desktop-ui/node_modules/
+desktop-ui/dist/
+desktop-ui/*.tsbuildinfo
+__pycache__/
+*.py[cod]

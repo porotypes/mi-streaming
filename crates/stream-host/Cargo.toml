@@ -1,0 +1,19 @@
+[package]
+name = "mi-stream-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+stream-protocol = { path = "../stream-protocol" }
+anyhow = "1.0"
+clap = { version = "4.5", default-features = false, features = ["std", "derive", "env", "help", "usage", "error-context"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+getrandom = "0.3"
+ctrlc = "3.4"
+socket2 = "0.6"
+tiny_http = "0.12"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_Threading", "Win32_Security"] }

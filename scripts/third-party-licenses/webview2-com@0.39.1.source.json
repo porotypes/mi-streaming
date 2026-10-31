@@ -1,0 +1,12 @@
+{
+  "package": "webview2-com",
+  "version": "0.39.1",
+  "license": "MIT",
+  "repository": "https://github.com/wravery/webview2-rs",
+  "reason": "The published crate declares MIT but omits the repository-root license file. This notice is from the exact commit identified by the published crate .cargo_vcs_info.json.",
+  "published_git_head": "edc2caf886175ccaebe86078c9cfe1ae2a187328",
+  "path_in_vcs": "crates/webview2-com",
+  "notice_url": "https://raw.githubusercontent.com/wravery/webview2-rs/edc2caf886175ccaebe86078c9cfe1ae2a187328/LICENSE",
+  "notice_sha256": "0dcf41516e608bbcb6cdc5229feb7b86fe4a643b85e7df251133c93408fdac73",
+  "package_metadata_url": "https://crates.io/api/v1/crates/webview2-com/0.39.1"
+}

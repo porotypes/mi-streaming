@@ -1,0 +1,6 @@
+<!-- Android TV banners use the required 320:180 aspect ratio. Only three simple paths. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools" tools:ignore="VectorRaster" android:width="320dp" android:height="180dp" android:viewportWidth="320" android:viewportHeight="180">
+    <path android:fillColor="#101B29" android:pathData="M0,0h320v180h-320z" />
+    <path android:strokeColor="#61E1BE" android:strokeWidth="7" android:fillColor="#00000000" android:pathData="M94,49h132v78h-132z M136,145h48 M160,127v18" />
+    <path android:fillColor="#61E1BE" android:pathData="M148,68l30,20 -30,20z" />
+</vector>

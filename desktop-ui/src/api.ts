@@ -1,0 +1,79 @@
+export interface Settings {
+  tv_ip: string
+  pc_ip: string
+  port: number
+  width: number
+  height: number
+  fps: number
+  bitrate_mbps: number
+  audio: boolean
+  statsVisible: boolean
+  statsCorner: 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right'
+}
+
+export interface Status {
+  version: string
+  settings: Settings
+  adb_available: boolean
+  apk_available: boolean
+  busy: boolean
+  activity: string
+  device?: { state: string; model?: string; api?: string | number } | null
+  error?: string | null
+  streaming: boolean
+  encoder?: string
+  encoder_error?: string | null
+}
+
+export const defaultSettings: Settings = {
+  tv_ip: '', pc_ip: '', port: 47990,
+  width: 2560, height: 1440, fps: 60, bitrate_mbps: 30, audio: true,
+  statsVisible: true, statsCorner: 'top-left',
+}
+
+export function readToken() {
+  const token = new URLSearchParams(window.location.hash.slice(1)).get('token')
+  try {
+    if (token) {
+      sessionStorage.setItem('mi-stream-control-token', token)
+      history.replaceState(null, '', window.location.pathname + window.location.search)
+      return token
+    }
+    return sessionStorage.getItem('mi-stream-control-token') || ''
+  } catch {
+    // The URL hash remains available if browser storage has been disabled.
+    return token || ''
+  }
+}
+
+export async function requestStatus(token: string, path = '/api/status', body?: Settings | Record<string, never>): Promise<Status> {
+  const response = await fetch(path, {
+    method: body === undefined ? 'GET' : 'POST',
+    headers: { 'X-Mi-Token': token, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+    cache: 'no-store',
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  })
+  if (response.status === 401 || response.status === 403) {
+    throw new Error('连接凭据已过期，请重新打开 Mi Stream。')
+  }
+  const data = await response.json().catch(() => { throw new Error('电脑端没有返回有效响应，请确认 Mi Stream 正在运行。') })
+  if (!response.ok) throw new Error(typeof data.error === 'string' ? data.error : '操作未完成，请重试。')
+  if (!data.settings || typeof data.streaming !== 'boolean') throw new Error('电脑端状态不完整，请重新打开控制台。')
+  return data as Status
+}
+
+export function validIPv4(value: string) {
+  const parts = value.trim().split('.')
+  return parts.length === 4 && parts.every(p => /^\d{1,3}$/.test(p) && Number(p) <= 255)
+}
+
+export function normalizeSettings(settings: Settings): Settings {
+  return {
+    tv_ip: settings.tv_ip, pc_ip: settings.pc_ip, port: settings.port,
+    width: settings.width, height: settings.height, fps: settings.fps,
+    bitrate_mbps: settings.bitrate_mbps, audio: settings.audio,
+    statsVisible: settings.statsVisible ?? true,
+    statsCorner: ['top-left', 'top-right', 'bottom-left', 'bottom-right'].includes(settings.statsCorner)
+      ? settings.statsCorner : 'top-left',
+  }
+}

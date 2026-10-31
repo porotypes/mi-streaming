@@ -1,0 +1,12 @@
+{
+  "package": "webview2-com-macros",
+  "version": "0.8.1",
+  "license": "MIT",
+  "repository": "https://github.com/wravery/webview2-rs",
+  "reason": "The published crate declares MIT but omits the repository-root license file. This notice is from the exact commit identified by the published crate .cargo_vcs_info.json.",
+  "published_git_head": "dffa41a8a46d3f5565eefbff2de57d38d399f158",
+  "path_in_vcs": "crates/callback-macros",
+  "notice_url": "https://raw.githubusercontent.com/wravery/webview2-rs/dffa41a8a46d3f5565eefbff2de57d38d399f158/LICENSE",
+  "notice_sha256": "0dcf41516e608bbcb6cdc5229feb7b86fe4a643b85e7df251133c93408fdac73",
+  "package_metadata_url": "https://crates.io/api/v1/crates/webview2-com-macros/0.8.1"
+}

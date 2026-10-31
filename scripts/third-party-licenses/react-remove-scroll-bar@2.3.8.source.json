@@ -1,0 +1,9 @@
+{
+  "package": "react-remove-scroll-bar",
+  "version": "2.3.8",
+  "reason": "Published npm package declares MIT and names Anton Korzunov as author but omits the LICENSE file. The project author subsequently added the full MIT notice to the official repository.",
+  "published_git_head": "b3b1287aad81def2e2ae707274b74531b61ddbaf",
+  "notice_commit": "7301c160fda44cb8cf2b9fdfde61efad35736196",
+  "notice_url": "https://raw.githubusercontent.com/theKashey/react-remove-scroll-bar/7301c160fda44cb8cf2b9fdfde61efad35736196/LICENSE",
+  "package_metadata_url": "https://registry.npmjs.org/react-remove-scroll-bar/2.3.8"
+}
