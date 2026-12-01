@@ -39,6 +39,10 @@ pub struct Cli {
     /// Target interval between NVENC IDRs in milliseconds; unset preserves the 30-frame GOP.
     #[arg(long, env = "MI_STREAM_NVENC_IDR_MS", global = true, value_parser=clap::value_parser!(u32).range(100..=2000))]
     pub nvenc_idr_ms: Option<u32>,
+    /// NVENC VBV capacity in average frame sizes; 1 limits rate-control buffering
+    /// on constrained links. This is not a hard per-frame byte limit.
+    #[arg(long, env = "MI_STREAM_NVENC_VBV_FRAMES", global = true, default_value_t = 2, value_parser=clap::value_parser!(u32).range(1..=2))]
+    pub nvenc_vbv_frames: u32,
     /// UDP burst pacing ceiling; 80 fits typical 100 Mbps TV Ethernet
     #[arg(long, default_value_t = 80, global = true, value_parser=clap::value_parser!(u32).range(20..=900))]
     pub pace_mbps: u32,

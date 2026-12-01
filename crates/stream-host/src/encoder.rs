@@ -135,7 +135,7 @@ pub fn args(cli: &Cli, s: &Start, encoder: Encoder) -> Result<Vec<String>> {
             "-flags:v".into(),
             "-global_header".into(),
             "-bufsize".into(),
-            (rate / s.fps * 2).to_string(),
+            (rate / s.fps * cli.nvenc_vbv_frames).to_string(),
         ]),
         Encoder::Auto => unreachable!(),
     }
@@ -479,6 +479,18 @@ mod tests {
         let amf = args(&cli, &config, Encoder::Amf).unwrap();
         assert_eq!(option(&amf, "-g"), "30");
         assert!(!amf.iter().any(|arg| arg == "-preset"));
+    }
+
+    #[test]
+    fn nvenc_one_frame_vbv_is_opt_in_and_leaves_amf_unchanged() {
+        let cli = Cli::parse_from(["host", "--nvenc-vbv-frames", "1"]);
+        let nvenc = args(&cli, &start(), Encoder::Nvenc).unwrap();
+        assert_eq!(option(&nvenc, "-bufsize"), "500000");
+        assert_eq!(option(&nvenc, "-b:v"), "30000000");
+        let amf = args(&cli, &start(), Encoder::Amf).unwrap();
+        assert_eq!(option(&amf, "-bufsize"), "3000000");
+        assert!(Cli::try_parse_from(["host", "--nvenc-vbv-frames", "0"]).is_err());
+        assert!(Cli::try_parse_from(["host", "--nvenc-vbv-frames", "3"]).is_err());
     }
 
     #[test]

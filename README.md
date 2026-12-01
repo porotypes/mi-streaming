@@ -184,7 +184,9 @@ Remove-Item Env:MI_STREAM_NVENC_PRESET
 `MI_STREAM_NVENC_IDR_MS=250`（PowerShell：`$env:MI_STREAM_NVENC_IDR_MS = '250'`）。
 以 60 fps 计，目标 GOP 从 30 帧缩至 15 帧。它是恢复速度选项，不会直接降低解码耗时；
 更频繁的 IDR 可能加重 Wi‑Fi 突发或降低画质，若断续更多就移除此变量恢复默认。
-若怀疑链路拥塞，另外单独对比 1080p60 / 20 Mbps，不要与预设或 GOP 一起改。
+若怀疑无线链路被关键帧突发打满，先单独试 `$env:MI_STREAM_NVENC_VBV_FRAMES = '1'`，
+退出后用 `Remove-Item Env:MI_STREAM_NVENC_VBV_FRAMES` 还原默认 2。它只调整 NVENC 码率控制缓冲，
+并非每帧硬上限；应比较关键帧大小、丢包和画质。也可单独对比 1080p60 / 20 Mbps。
 
 - 主机日志的 **encoder fps** 是 FFmpeg 完整访问单元速率，**send fps** 是主机发送完成速率。
   **send frame max** 是本机发完一帧所用的窗口最大时间（含限速、非网络单程时延）。
@@ -254,6 +256,12 @@ python scripts/smoke-stream.py --seconds 10 --drop-every 1000 --report artifacts
 ```
 
 该脚本使用 Python 标准库，检查配对、会话、心跳和音视频数据包；`--drop-every` 可模拟视频分片丢失。
+
+无主机或电视时，从仓库根目录运行 `bash scripts/stream-simulation/run.sh`
+（需要 Bash、Python 3.10+、带 libx265 的 FFmpeg 和 JDK 21）。
+它通过本机 TCP/UDP 测试无丢包、单片丢包与抖动、同一帧丢两片三类工况，
+再用同样的扰动重新验证 Android 的组帧逻辑。脚本输出目录路径，内含 JSON 和 JVM 回放结果；
+不代表真实 Wi‑Fi、NVENC、MediaCodec 或显示延迟。
 
 ## 使用限制
 
