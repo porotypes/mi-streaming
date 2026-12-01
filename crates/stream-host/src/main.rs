@@ -351,6 +351,10 @@ fn run_session(
     });
     let last_frame = Arc::new(AtomicU64::new(0));
     let frames = Arc::new(AtomicU64::new(0));
+    let encoded = Arc::new(AtomicU64::new(0));
+    let max_send_us = Arc::new(AtomicU64::new(0));
+    let encoded_out = encoded.clone();
+    let send_peak = max_send_us.clone();
     let bytes = Arc::new(AtomicU64::new(0));
     let queue = Arc::new(video_queue::VideoQueue::default());
     let (alive, stop_video, capture_queue) = (last_frame.clone(), stop.clone(), queue.clone());
@@ -379,6 +383,7 @@ fn run_session(
                         data: au.data,
                     });
                     id = id.wrapping_add(1);
+                    encoded_out.fetch_add(1, Ordering::Relaxed);
                     alive.store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
                 }
             }
@@ -401,6 +406,7 @@ fn run_session(
             if stop_send.load(Ordering::Relaxed) {
                 break;
             }
+            let send_started = Instant::now();
             write_packets(&f, true, |packet| {
                 if stop_send.load(Ordering::Relaxed) {
                     return Err(std::io::Error::new(
@@ -411,6 +417,7 @@ fn run_session(
                 pacer.wait(packet.len());
                 socket.send(packet).map(|_| ())
             })?;
+            send_peak.fetch_max(send_started.elapsed().as_micros() as u64, Ordering::Relaxed);
             frames_out.fetch_add(1, Ordering::Relaxed);
             bytes_out.fetch_add(f.data.len() as u64, Ordering::Relaxed);
         }
@@ -425,7 +432,7 @@ fn run_session(
         );
         let mut last_ping = Instant::now();
         let mut last_log = Instant::now();
-        let mut previous = (0, 0);
+        let mut previous = (0, 0, 0);
         loop {
             if shutdown.load(Ordering::Relaxed) {
                 break;
@@ -460,14 +467,18 @@ fn run_session(
             if last_log.elapsed() > Duration::from_secs(2) {
                 let f = frames.load(Ordering::Relaxed);
                 let b = bytes.load(Ordering::Relaxed);
+                let e = encoded.load(Ordering::Relaxed);
+                let peak_ms = max_send_us.swap(0, Ordering::Relaxed) as f64 / 1000.0;
                 let sec = last_log.elapsed().as_secs_f64();
                 println!(
-                    "send {:.1} fps | {:.1} Mbps encoded | {} congestion drops",
+                    "send {:.1} fps | {:.1} Mbps encoded | {} congestion drops | encoder {:.1} fps | send frame max {:.1} ms",
                     (f - previous.0) as f64 / sec,
                     (b - previous.1) as f64 * 8.0 / sec / 1e6,
-                    queue.dropped()
+                    queue.dropped(),
+                    (e - previous.2) as f64 / sec,
+                    peak_ms
                 );
-                previous = (f, b);
+                previous = (f, b, e);
                 last_log = Instant::now();
             }
         }

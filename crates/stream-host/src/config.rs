@@ -33,6 +33,12 @@ pub struct Cli {
     /// NVIDIA encoding GPU index (NVENC order, separate from the DXGI capture adapter)
     #[arg(long, default_value_t = 0, global = true)]
     pub nvenc_gpu: u32,
+    /// NVENC speed preset: p1 is fastest, p4 is the default quality/speed balance.
+    #[arg(long, env = "MI_STREAM_NVENC_PRESET", value_enum, default_value = "p4", global = true)]
+    pub nvenc_preset: NvencPreset,
+    /// Target interval between NVENC IDRs in milliseconds; unset preserves the 30-frame GOP.
+    #[arg(long, env = "MI_STREAM_NVENC_IDR_MS", global = true, value_parser=clap::value_parser!(u32).range(100..=2000))]
+    pub nvenc_idr_ms: Option<u32>,
     /// UDP burst pacing ceiling; 80 fits typical 100 Mbps TV Ethernet
     #[arg(long, default_value_t = 80, global = true, value_parser=clap::value_parser!(u32).range(20..=900))]
     pub pace_mbps: u32,
@@ -70,6 +76,21 @@ impl Encoder {
             Self::Auto => "auto",
             Self::Amf => "amf",
             Self::Nvenc => "nvenc",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum NvencPreset {
+    P1,
+    P4,
+}
+
+impl NvencPreset {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::P1 => "p1",
+            Self::P4 => "p4",
         }
     }
 }

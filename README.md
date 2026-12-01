@@ -167,6 +167,33 @@ cd mi-streaming
 
 `doctor` 会实际采集桌面并进行硬件编码。使用与本机显卡匹配的后端，结合电视端播放统计检查完整串流链路。
 
+### NVIDIA + Wi‑Fi 延迟排查
+
+默认仍是 NVENC P4、30 帧 GOP；AMD 不受以下选项影响。固定同一游戏场景，
+先录一段 1440p60 / 同一码率的默认基线，再单独测试 P1（最快预设，可能降低同码率画质）：
+
+```powershell
+.\artifacts\mi-stream-host.exe --encoder nvenc --nvenc-preset p1 doctor
+$env:MI_STREAM_NVENC_PRESET = 'p1'
+.\artifacts\MiStreaming.exe
+# 退出本次串流程序后还原
+Remove-Item Env:MI_STREAM_NVENC_PRESET
+```
+
+若主机编码已接近 60 fps，但丢帧后常长时间等画面恢复，可单独试
+`MI_STREAM_NVENC_IDR_MS=250`（PowerShell：`$env:MI_STREAM_NVENC_IDR_MS = '250'`）。
+以 60 fps 计，目标 GOP 从 30 帧缩至 15 帧。它是恢复速度选项，不会直接降低解码耗时；
+更频繁的 IDR 可能加重 Wi‑Fi 突发或降低画质，若断续更多就移除此变量恢复默认。
+若怀疑链路拥塞，另外单独对比 1080p60 / 20 Mbps，不要与预设或 GOP 一起改。
+
+- 主机日志的 **encoder fps** 是 FFmpeg 完整访问单元速率，**send fps** 是主机发送完成速率。
+  **send frame max** 是本机发完一帧所用的窗口最大时间（含限速、非网络单程时延）。
+- 电视显示 **组帧 / 提交 fps**。主机编码快但发送慢，先查主机发送与拥塞丢帧；
+  发送快但组帧慢，查 Wi‑Fi 和重组；组帧快但提交慢，比较组帧到解码输入与解码输入到提交。
+- Surface 回报不是光子时间。不同设备的单调时钟不可直接相减；
+  真实按键到画面延迟用同一台高速相机测，至少比较中位数和 P95。
+
+
 指定编码器或显卡、显示器：
 
 ```powershell

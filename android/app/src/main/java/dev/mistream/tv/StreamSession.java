@@ -45,7 +45,7 @@ final class StreamSession implements AutoCloseable {
     private volatile long receivedBytes, invalidPackets;
     private volatile double networkRttMs = Double.NaN;
     private final VideoPacketStats packetStats = new VideoPacketStats();
-    private long previousBytes, previousFrames, previousStatsNs = System.nanoTime();
+    private long previousBytes, previousFrames, previousAssembled, previousStatsNs = System.nanoTime();
 
     StreamSession(Config config, Surface surface, Listener listener) {
         this.config = config; this.surface = surface; this.listener = listener;
@@ -164,11 +164,13 @@ final class StreamSession implements AutoCloseable {
         long now = System.nanoTime(), bytes = receivedBytes;
         VideoDecoder video = decoder;
         long frames = video == null ? 0 : video.rendered;
+        VideoAssembler assembly = assembler;
+        long assembled = assembly == null ? 0 : assembly.delivered;
         double seconds = Math.max(0.001, (now - previousStatsNs) / 1e9);
         double mbps = (bytes - previousBytes) * 8 / seconds / 1e6;
         double fps = (frames - previousFrames) / seconds;
-        previousBytes = bytes; previousFrames = frames; previousStatsNs = now;
-        VideoAssembler assembly = assembler;
+        double assembledFps = (assembled - previousAssembled) / seconds;
+        previousBytes = bytes; previousFrames = frames; previousAssembled = assembled; previousStatsNs = now;
         AudioPlayer player = audio;
         AudioJitter audioJitter = jitter;
         VideoPacketStats.Snapshot packets = packetStats.snapshot();
@@ -177,13 +179,17 @@ final class StreamSession implements AutoCloseable {
         VideoDecoder.RenderTiming timing = video == null ? null : video.renderTiming();
         String surfaceTiming = timing == null || timing.samples == 0
                 ? "Surface 回报：无有效样本（非光子）"
-                : String.format(Locale.US, "提交→Surface %.1f / %.1f ms（均/最大，%d 样本）\n接收→Surface %.1f / %.1f ms（非光子）",
+                : String.format(Locale.US, "提交→Surface %.1f / %.1f ms（均/最大，%d 样本）\n组帧→Surface %.1f / %.1f ms（非光子）",
                         timing.surfaceMeanMs, timing.surfaceMaxMs, timing.samples, timing.receiveMeanMs, timing.receiveMaxMs);
+        VideoDecoder.DecodeTiming decode = video == null ? null : video.decodeTiming;
+        String decodeTiming = decode == null ? "电视解码：暂无样本"
+                : String.format(Locale.US, "等送解码 %.1f ms · 解码至提交 %.1f ms（最近帧）",
+                        decode.inputWaitMs, decode.codecOutputMs);
         return String.format(Locale.US,
-                "HEVC  %d × %d  ·  目标 60 fps\n提交 %.1f fps  ·  %.1f Mbps\n网络往返 RTT %s\n电视解码/队列 %.1f ms\n%s\n视频分片丢包 %s（累计 / FEC 前）\nFEC 恢复 %d  ·  视频断续 %d  ·  队列丢帧 %d\n音频断续 %d  ·  播放重置 %d  ·  缓冲 %.0f ms\n无效数据包 %d\n丢包仅统计已见帧；延迟非端到端",
+                "HEVC  %d × %d  ·  目标 60 fps\n组帧 %.1f / 提交 %.1f fps  ·  %.1f Mbps\n网络往返 RTT %s\n%s\n%s\n视频分片丢包 %s（累计 / FEC 前）\nFEC 恢复 %d  ·  视频断续 %d  ·  队列丢帧 %d\n音频断续 %d  ·  播放重置 %d  ·  缓冲 %.0f ms\n无效数据包 %d\n丢包仅统计已见帧；延迟非端到端",
                 video == null || video.outputWidth == 0 ? config.width : video.outputWidth,
                 video == null || video.outputHeight == 0 ? config.height : video.outputHeight,
-                fps, mbps, rtt, video == null ? 0 : video.decodeMs, surfaceTiming, loss,
+                assembledFps, fps, mbps, rtt, decodeTiming, surfaceTiming, loss,
                 assembly == null ? 0 : assembly.recovered, assembly == null ? 0 : assembly.lost,
                 video == null ? 0 : video.queueDrops, audioJitter == null ? 0 : audioJitter.gaps,
                 player == null ? 0 : player.resets, player == null ? 0 : player.bufferFrames / 48.0,

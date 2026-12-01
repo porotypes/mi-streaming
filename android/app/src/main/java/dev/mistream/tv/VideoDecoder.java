@@ -36,6 +36,22 @@ final class VideoDecoder implements AutoCloseable {
             this.receivedNs = receivedNs; this.releasedNs = releasedNs; this.generation = generation;
         }
     }
+    private static final class Submission {
+        final long assembledNs, codecInputNs;
+        Submission(long assembledNs, long codecInputNs) {
+            this.assembledNs = assembledNs;
+            this.codecInputNs = codecInputNs;
+        }
+    }
+
+    static final class DecodeTiming {
+        final double inputWaitMs, codecOutputMs;
+        DecodeTiming(Submission input, long releaseNs) {
+            inputWaitMs = (input.codecInputNs - input.assembledNs) / 1e6;
+            codecOutputMs = (releaseNs - input.codecInputNs) / 1e6;
+        }
+    }
+
     interface Listener { void failure(String message); }
     private static final class Work {
         final VideoAssembler.Frame frame;
@@ -60,7 +76,7 @@ final class VideoDecoder implements AutoCloseable {
     private boolean awaitingKey = true;
     private volatile int generation;
     volatile long rendered, queueDrops;
-    volatile double decodeMs;
+    volatile DecodeTiming decodeTiming;
     volatile int outputWidth, outputHeight;
     final String codecName;
 
@@ -115,7 +131,7 @@ final class VideoDecoder implements AutoCloseable {
     }
 
     synchronized void gap() {
-        queue.clear(); generation++; awaitingKey = true;
+        queue.clear(); generation++; awaitingKey = true; decodeTiming = null;
         synchronized (renderLock) { renderRecords.clear(); }
     }
 
@@ -134,7 +150,7 @@ final class VideoDecoder implements AutoCloseable {
     private void run() {
         android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY);
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
-        LinkedHashMap<Long, Long> submitted = new LinkedHashMap<>();
+        LinkedHashMap<Long, Submission> submitted = new LinkedHashMap<>();
         boolean codecHasInput = false;
         int codecGeneration = -1;
         try {
@@ -168,7 +184,7 @@ final class VideoDecoder implements AutoCloseable {
                     codec.queueInputBuffer(input, 0, 0, work.frame.pts, 0); continue;
                 }
                 buffer.clear(); buffer.put(work.frame.bytes);
-                submitted.put(work.frame.pts, work.frame.receivedNs);
+                submitted.put(work.frame.pts, new Submission(work.frame.receivedNs, System.nanoTime()));
                 while (submitted.size() > 64) submitted.remove(submitted.keySet().iterator().next());
                 codec.queueInputBuffer(input, 0, work.frame.bytes.length, work.frame.pts, 0);
                 codecHasInput = true;
@@ -186,7 +202,7 @@ final class VideoDecoder implements AutoCloseable {
         }
     }
 
-    private void drain(MediaCodec.BufferInfo info, LinkedHashMap<Long, Long> submitted, long timeoutUs, int codecGeneration) {
+    private void drain(MediaCodec.BufferInfo info, LinkedHashMap<Long, Submission> submitted, long timeoutUs, int codecGeneration) {
         int latest = -1;
         long latestPts = 0;
         while (running) {
@@ -213,11 +229,11 @@ final class VideoDecoder implements AutoCloseable {
             // Wire PTS belongs to the PC session, not the TV's monotonic clock. A remote
             // timestamp outside SurfaceView's 1 s scheduling window disables frame drops.
             // Use local "now" so SurfaceView can keep only the newest buffer per VSYNC.
-            Long arrival = submitted.remove(latestPts);
+            Submission input = submitted.remove(latestPts);
             long releaseNs = System.nanoTime();
-            trackRelease(latestPts, arrival, releaseNs, codecGeneration);
+            trackRelease(latestPts, input == null ? null : input.assembledNs, releaseNs, codecGeneration);
             codec.releaseOutputBuffer(latest, releaseNs);
-            if (arrival != null) decodeMs = (System.nanoTime() - arrival) / 1_000_000.0;
+            if (input != null) decodeTiming = new DecodeTiming(input, releaseNs);
             rendered++;
         }
     }

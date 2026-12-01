@@ -116,7 +116,7 @@ pub fn args(cli: &Cli, s: &Start, encoder: Encoder) -> Result<Vec<String>> {
             "-gpu".into(),
             cli.nvenc_gpu.to_string(),
             "-preset".into(),
-            "p4".into(),
+            cli.nvenc_preset.as_str().into(),
             "-tune".into(),
             "ull".into(),
             "-rc-lookahead".into(),
@@ -139,6 +139,10 @@ pub fn args(cli: &Cli, s: &Start, encoder: Encoder) -> Result<Vec<String>> {
         ]),
         Encoder::Auto => unreachable!(),
     }
+    let gop = match (encoder, cli.nvenc_idr_ms) {
+        (Encoder::Nvenc, Some(ms)) => (s.fps * ms).div_ceil(1000),
+        _ => 30,
+    };
     a.extend([
         "-profile:v".into(),
         "main".into(),
@@ -149,7 +153,7 @@ pub fn args(cli: &Cli, s: &Start, encoder: Encoder) -> Result<Vec<String>> {
         "-maxrate".into(),
         rate.to_string(),
         "-g".into(),
-        "30".into(),
+        gop.to_string(),
         "-bf".into(),
         "0".into(),
         "-color_range".into(),
@@ -458,6 +462,23 @@ mod tests {
             assert_eq!(option(&a, key), value, "{key}");
         }
         assert!(!a.iter().any(|s| s.contains("amf")));
+    }
+
+    #[test]
+    fn nvenc_speed_and_recovery_controls_leave_amf_unchanged() {
+        let cli = Cli::parse_from([
+            "host", "--nvenc-preset", "p1", "--nvenc-idr-ms", "250",
+        ]);
+        let mut config = start();
+        let nvenc = args(&cli, &config, Encoder::Nvenc).unwrap();
+        assert_eq!(option(&nvenc, "-preset"), "p1");
+        assert_eq!(option(&nvenc, "-g"), "15");
+        config.fps = 30;
+        let nvenc = args(&cli, &config, Encoder::Nvenc).unwrap();
+        assert_eq!(option(&nvenc, "-g"), "8");
+        let amf = args(&cli, &config, Encoder::Amf).unwrap();
+        assert_eq!(option(&amf, "-g"), "30");
+        assert!(!amf.iter().any(|arg| arg == "-preset"));
     }
 
     #[test]
