@@ -24,6 +24,8 @@ namespace MiStreaming.Diagnostics
         private readonly Font clockFont = new Font("Consolas", 40, FontStyle.Bold);
         private readonly Font helpFont = new Font("Segoe UI", 16);
         private readonly System.Windows.Forms.Timer lifetime = new System.Windows.Forms.Timer();
+        private static readonly Brush[] Swatches = { Brushes.Black, Brushes.White, Brushes.Red, Brushes.Lime,
+            Brushes.Blue, Brushes.Cyan, Brushes.Magenta, Brushes.Yellow };
         private readonly uint[] gamepadButtons = new uint[4];
         private Thread clockThread;
         private volatile bool closing;
@@ -244,6 +246,14 @@ namespace MiStreaming.Diagnostics
                     new RectangleF(w * .05f, h * .87f, w * .9f, h * .06f), centered);
                 g.DrawString("For optical testing: film the physical button and TV together.", helpFont, ink,
                     new RectangleF(w * .05f, h * .93f, w * .9f, h * .04f), centered);
+            }
+            // Uniform patches for sampling decoded YUV, independent of text/flash.
+            for (int i = 0; i < Swatches.Length; i++)
+            {
+                int left = (int)Math.Floor(w * (.10 + .10 * i));
+                int right = (int)Math.Floor(w * (.10 + .10 * (i + 1)));
+                g.FillRectangle(Swatches[i], left, (int)Math.Floor(h * .185),
+                    right - left, (int)Math.Floor(h * .035));
             }
             int top = (int)Math.Floor(h * .45), bottom = (int)Math.Floor(h * .55);
             int inverseTop = (int)Math.Floor(h * .58), inverseBottom = (int)Math.Floor(h * .68);

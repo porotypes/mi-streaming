@@ -211,3 +211,20 @@ tools/ffmpeg/bin/ffmpeg.exe -hide_banner -loglevel error -i artifacts/check.hevc
 Windows 运行包仅打包主机、内嵌网页、APK、FFmpeg、ADB 及许可/说明，不包含已保存口令、电视地址或抓取的画面/声音。ADB 来自本机已安装的 Android SDK Platform-Tools 37.0.0-14910828，已复制到 `tools/adb` 并验证能启动；随附必要 DLL、NOTICE 与 SHA256 清单。另收集 49 个前端生产依赖和 39 个 Rust registry 依赖的许可/版权声明；许可清单绑定对应 lockfile 的 SHA256，避免依赖更新后沿用旧清单。
 
 便携目录已从自身工作目录独立启动复测（备用控制/UI 端口，未开始电视采集）：内嵌 HTML 与两个 JS/CSS 资源返回正常，带授权的状态接口正常，未授权请求为 401，错误 Origin/Host 为 403，随附 ADB 与 APK 均可用，电视地址初始为空，EXE/APK 与最终源构建哈希一致。测试进程已停止，其临时运行状态已移出分发目录后才重建 ZIP。检查结果见 [便携包记录](../artifacts/package-smoke.json)。
+
+## NVIDIA GPU 路径：主机侧 A/B 验证
+
+`scale_d3d11` 候选让桌面帧留在 D3D11 显存，转换成 NV12 后直接交给同一张显卡上的 NVENC；它只用于实验脚本，发布版仍使用显式 BT.709 限幅的 CPU 转换路径。
+
+在 Windows 的 NVIDIA 物理桌面运行（所需工具：仓库固定版 FFmpeg、Rust、Python + `opencv-python` / `numpy`）。先关闭现有串流和其它 FFmpeg 进程，把鼠标移出色块：
+
+```powershell
+py scripts/measure-encoder-age.py --series nvenc --output artifacts/nvenc-ab --seconds 15 --adapter 0 --monitor 0 --nvenc-gpu 0
+py scripts/measure-encoder-age.py --series nvenc --output artifacts/nvenc-ba --seconds 15 --adapter 0 --monitor 0 --nvenc-gpu 0 --groups nvenc-d3d11 nvenc-cpu
+```
+
+`--adapter` 是 DXGI 适配器索引，`--nvenc-gpu` 是 CPU 参考路径的 NVIDIA 编码索引，必须指向**同一张物理显卡**。多屏时 WinForms 的测试图编号不一定等于 DXGI 输出编号，必要时用 `--pattern-monitor` 指定。测试图应覆盖整个采集输出，并在 SDR 下跑。
+
+- 看 `report.json` 中的实际 AU 帧率、有效条码计数和稳态 P95/P99；仅比较画面和刷新率相同、条码验证覆盖率接近的组。再用同一真实游戏场景跑整条链路；本脚本不是 Wi‑Fi 或电视端到端测试。
+- `limited_bt709_swatches` 检查首张解码帧的八个纯色色块的 YUV 实际值（不是码流的颜色标签）。FFmpeg 9 的 `scale_d3d11` 没有显式颜色矩阵／范围控制；若 CPU 参考或候选不通过，不能根据延迟结果切换默认路径。即使通过，还需验证驱动、全屏负载和多显卡回退。若候选启动或色块检查失败，脚本保留 CPU 基线结果，并在 `failed_groups` 中记录原因、返回非零状态。
+- 可在无 GPU 的开发环境运行 `python scripts/test-measure-encoder-age.py`；测试核对参数和色块规则，用软件 FFmpeg 验证可区分 BT.709 限幅、BT.601 限幅和 BT.709 全幅，不验证真实 D3D11 延时。

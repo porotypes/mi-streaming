@@ -1,4 +1,4 @@
-"""Measure source-paint QPC -> complete local AMF/NUT packet arrival.
+"""Measure source-paint QPC -> complete local HEVC/NUT packet arrival.
 
 This diagnostic owns a temporary fullscreen source and FFmpeg subprocesses. It
 does not start a streaming host/TV or change the desktop refresh rate. It is not
@@ -16,11 +16,6 @@ import pathlib
 import subprocess
 import threading
 import time
-
-import cv2
-import numpy as np
-
-cv2.setNumThreads(2)
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 NO_WINDOW = 0x08000000
@@ -84,15 +79,45 @@ def build_boundary_helper(output):
     return exe
 
 
-def encoder_args(group, frames, monitor):
+def nvenc_args(group, frames, monitor, adapter, nvenc_gpu, ffmpeg):
+    # Keep settings identical for both runs. This GPU candidate is not used by
+    # the shipping host: FFmpeg 9 does not set explicit matrix/range in the blit.
+    source = (f"ddagrab=output_idx={monitor}:framerate=60:draw_mouse=1:"
+              "output_fmt=bgra:dup_frames=1,")
+    if group == "nvenc-d3d11":
+        source += "scale_d3d11=w=2560:h=1440:format=nv12"
+    else:
+        source += ("hwdownload,format=bgra,scale=2560:1440:flags=bilinear:"
+                   "in_range=full:out_range=tv:out_color_matrix=bt709,format=nv12")
+    args = [str(ffmpeg), "-hide_banner", "-loglevel", "warning", "-nostdin",
+            "-filter_threads", "2", "-filter_complex_threads", "2", "-threads", "2",
+            "-init_hw_device", f"d3d11va=cap:{adapter}", "-filter_hw_device", "cap",
+            "-filter_complex", source, "-an", "-c:v", "hevc_nvenc"]
+    # FFmpeg encodes D3D11 input on the device owning the texture. -gpu is a
+    # selector for the CPU input path, not a cross-adapter copy request.
+    if group == "nvenc-cpu":
+        args += ["-gpu", str(nvenc_gpu)]
+    return args + ["-preset", "p4", "-tune", "ull", "-rc-lookahead", "0",
+            "-zerolatency", "1", "-delay", "0", "-multipass", "disabled",
+            "-forced-idr", "1", "-strict_gop", "1", "-flags:v", "-global_header",
+            "-profile:v", "main", "-rc", "cbr", "-b:v", "30000000",
+            "-maxrate", "30000000", "-bufsize", "1000000", "-g", "30", "-bf", "0",
+            "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709",
+            "-color_trc", "bt709", "-aud", "1", "-flush_packets", "1",
+            "-write_index", "0", "-frames:v", str(frames), "-f", "nut", "pipe:1"]
+
+
+def encoder_args(group, frames, monitor, adapter, nvenc_gpu, ffmpeg):
+    if group.startswith("nvenc-"):
+        return nvenc_args(group, frames, monitor, adapter, nvenc_gpu, ffmpeg)
     source = (f"vsrc_amf=monitor_index={monitor}:framerate=60:capture_mode=keep_framerate,"
               "vpp_amf=w=2560:h=1440:format=nv12:color_profile=bt709:in_color_range=full:"
               "out_color_range=studio:in_primaries=bt709:out_primaries=bt709:"
               "in_trc=iec61966-2-1:out_trc=bt709")
     flags = "-global_header" if group == "baseline" else "-global_header+low_delay"
-    args = [str(ROOT / "tools/ffmpeg/bin/ffmpeg.exe"), "-hide_banner", "-loglevel", "warning",
+    args = [str(ffmpeg), "-hide_banner", "-loglevel", "warning",
             "-nostdin", "-filter_threads", "2", "-filter_complex_threads", "2", "-threads", "2",
-            "-init_hw_device", "d3d11va=cap:0", "-init_hw_device", "amf=amf@cap",
+            "-init_hw_device", f"d3d11va=cap:{adapter}", "-init_hw_device", "amf=amf@cap",
             "-filter_hw_device", "amf", "-f", "lavfi", "-i", source,
             "-an", "-c:v", "hevc_amf", "-usage", "ultralowlatency", "-quality", "balanced",
             "-max_au_size", "2000000", "-enforce_hrd", "1", "-async_depth", "1",
@@ -107,8 +132,8 @@ def encoder_args(group, frames, monitor):
     return args + ["-f", "nut", "pipe:1"]
 
 
-def capture(group, output, seconds, monitor):
-    args = encoder_args(group, round(seconds * 60), monitor)
+def capture(group, output, seconds, monitor, adapter, nvenc_gpu, ffmpeg):
+    args = encoder_args(group, round(seconds * 60), monitor, adapter, nvenc_gpu, ffmpeg)
     (output / (group + "-command.json")).write_text(json.dumps(args, indent=2), encoding="utf-8")
     chunks, payload = [], []
     total = 0
@@ -142,6 +167,8 @@ def capture(group, output, seconds, monitor):
     with nut.open("wb") as stream:
         for data in payload:
             stream.write(data)
+    if not chunks:
+        raise RuntimeError(f"{group}: FFmpeg produced no encoded data; see stderr log")
     metadata = {"group": group, "process_start_qpc_us": started,
                 "last_read_qpc_us": chunks[-1]["read_end_qpc_us"], "bytes": total, "chunks": chunks}
     (output / (group + "-chunks.json")).write_text(json.dumps(metadata), encoding="utf-8")
@@ -149,6 +176,8 @@ def capture(group, output, seconds, monitor):
 
 
 def distribution(values):
+    import numpy as np
+
     if not values:
         return None
     return {"count": len(values), "min_ms": float(min(values)),
@@ -158,6 +187,9 @@ def distribution(values):
 
 
 def analyze(group, output, helper, known, decoder):
+    import cv2
+
+    cv2.setNumThreads(2)
     metadata = json.loads((output / (group + "-chunks.json")).read_text())
     chunks = metadata["chunks"]
     chunk_ends = [chunk["end_offset"] for chunk in chunks]
@@ -167,6 +199,8 @@ def analyze(group, output, helper, known, decoder):
     (output / (group + "-boundaries.csv")).write_text("index,end_offset,bytes,key\n" + result.stdout,
                                                         encoding="utf-8")
     boundaries = [line.split(",") for line in result.stdout.splitlines()]
+    if not boundaries:
+        raise RuntimeError(f"{group}: no complete NUT access units")
     cap = cv2.VideoCapture(str(nut))
     if not cap.isOpened():
         raise RuntimeError("OpenCV cannot decode captured NUT")
@@ -207,7 +241,10 @@ def analyze(group, output, helper, known, decoder):
         raise RuntimeError("decoded source timestamps regressed; frame-order mapping is unsafe")
     # Discard the first second after first packet, not the time spent launching FFmpeg.
     steady = [row for row in valid if row["receive_qpc_us"] - rows[0]["receive_qpc_us"] >= 1_000_000]
+    elapsed_us = rows[-1]["receive_qpc_us"] - rows[0]["receive_qpc_us"]
+    arrival_fps = (len(rows) - 1) * 1_000_000 / elapsed_us if elapsed_us > 0 else None
     report = {"group": group, "complete_access_units": len(rows), "verified_frames": len(valid),
+              "observed_access_units_per_second": arrival_fps,
               "rejected_frames": len(rows) - len(valid), "source_timestamp_regressions": regressions,
               "consecutive_repeated_source_frames": sum(b == a for a, b in zip(source_order, source_order[1:])),
               "all_frames": distribution([r["age_ms"] for r in valid]),
@@ -216,14 +253,76 @@ def analyze(group, output, helper, known, decoder):
     return {key: value for key, value in report.items() if key != "frames"}
 
 
+SWATCHES = {
+    "black": (0, 0, 0), "white": (255, 255, 255), "red": (255, 0, 0),
+    "green": (0, 255, 0), "blue": (0, 0, 255), "cyan": (0, 255, 255),
+    "magenta": (255, 0, 255), "yellow": (255, 255, 0),
+}
+
+
+def limited_709(rgb):
+    r, g, b = (v / 255 for v in rgb)
+    y = .2126 * r + .7152 * g + .0722 * b
+    return [round(16 + 219 * y), round(128 + 112 * (b - y) / (1 - .0722)),
+            round(128 + 112 * (r - y) / (1 - .2126))]
+
+
+def assess_swatches(raw, width, height, tolerance=5):
+    """Check actual decoded YUV bytes, not the encoder's color metadata tags."""
+    pixels = width * height
+    if min(width, height) < 32 or width % 2 or height % 2 or len(raw) != pixels * 3 // 2:
+        raise ValueError("expected one even-sized planar 8-bit YUV420 frame")
+    rows = {}
+    for i, (name, rgb) in enumerate(SWATCHES.items()):
+        cx, cy = round(width * (.15 + .1 * i)), round(height * .20)
+        values = []
+        for stride, x, y, offset in [(width, cx, cy, 0), (width // 2, cx // 2, cy // 2, pixels),
+                                     (width // 2, cx // 2, cy // 2, pixels * 5 // 4)]:
+            block = sorted(raw[offset + (y + dy) * stride + x + dx]
+                           for dy in range(-2, 3) for dx in range(-2, 3))
+            values.append(block[len(block) // 2])
+        target = limited_709(rgb)
+        rows[name] = {"observed_yuv": values, "expected_yuv": target,
+                      "max_abs_error": max(abs(a - b) for a, b in zip(values, target))}
+    peak = max(row["max_abs_error"] for row in rows.values())
+    return {"passed": peak <= tolerance, "max_abs_error": peak, "tolerance_codes": tolerance,
+            "samples": rows}
+
+
+def swatch_report(ffmpeg, nut):
+    result = subprocess.run([str(ffmpeg), "-hide_banner", "-loglevel", "error", "-nostdin",
+                             "-threads", "2", "-i", str(nut), "-frames:v", "1", "-pix_fmt", "yuv420p",
+                             "-f", "rawvideo", "pipe:1"],
+                            check=True, capture_output=True, timeout=30, creationflags=NO_WINDOW)
+    return assess_swatches(result.stdout, 2560, 1440)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=pathlib.Path)
     parser.add_argument("--seconds", type=float, default=10)
-    parser.add_argument("--monitor", type=int, default=0)
-    parser.add_argument("--groups", nargs="+", choices=["baseline", "low-delay", "low-delay-latency"],
-                        default=["baseline", "low-delay", "low-delay-latency"])
+    parser.add_argument("--monitor", type=int, default=0, help="FFmpeg capture output index")
+    parser.add_argument("--pattern-monitor", type=int,
+                        help="WinForms screen index for the pattern; defaults to --monitor")
+    parser.add_argument("--adapter", type=int, default=0, help="DXGI capture adapter index")
+    parser.add_argument("--nvenc-gpu", type=int, default=0,
+                        help="NVIDIA GPU index for CPU input; must identify the same GPU as --adapter")
+    parser.add_argument("--ffmpeg", type=pathlib.Path, default=ROOT / "tools/ffmpeg/bin/ffmpeg.exe")
+    parser.add_argument("--series", choices=["amf", "nvenc"], default="amf")
+    parser.add_argument("--groups", nargs="+",
+                        help="Override group order within selected series")
+    defaults = {"amf": ["baseline", "low-delay", "low-delay-latency"],
+                "nvenc": ["nvenc-cpu", "nvenc-d3d11"]}
     args = parser.parse_args()
+    if args.groups is None:
+        args.groups = defaults[args.series]
+    if set(args.groups) - set(defaults[args.series]):
+        parser.error("groups for this series: " + ", ".join(defaults[args.series]))
+    pattern_monitor = args.monitor if args.pattern_monitor is None else args.pattern_monitor
+    if min(args.monitor, args.adapter, args.nvenc_gpu, pattern_monitor) < 0:
+        parser.error("monitor and GPU indices must be nonnegative")
+    if not args.ffmpeg.is_file():
+        parser.error("FFmpeg binary not found: " + str(args.ffmpeg))
     if os.name != "nt" or not 2 <= args.seconds <= 60:
         parser.error("requires Windows and 2..60 seconds per group")
     if len(args.groups) != len(set(args.groups)):
@@ -240,9 +339,10 @@ def main():
     helper = build_boundary_helper(output)
     source_csv = output / "source.csv"
     stop = output / "source.stop"
+    failures = {}
     with (output / "source.stdout.log").open("wb") as stdout, (output / "source.stderr.log").open("wb") as stderr:
         source = subprocess.Popen(["powershell.exe", "-NoProfile", "-STA", "-File",
-            str(ROOT / "scripts/latency-pattern.ps1"), "-Monitor", str(args.monitor), "-Seconds", "240",
+            str(ROOT / "scripts/latency-pattern.ps1"), "-Monitor", str(pattern_monitor), "-Seconds", "240",
             "-LogPath", str(source_csv), "-StopFile", str(stop)], stdout=stdout, stderr=stderr,
             creationflags=NO_WINDOW)
         try:
@@ -254,7 +354,11 @@ def main():
             time.sleep(1)
             for group in args.groups:
                 print("Capturing " + group, flush=True)
-                capture(group, output, args.seconds, args.monitor)
+                try:
+                    capture(group, output, args.seconds, args.monitor, args.adapter,
+                            args.nvenc_gpu, args.ffmpeg.resolve())
+                except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+                    failures[group] = f"capture: {error}"
                 time.sleep(.5)
         finally:
             stop.touch()
@@ -269,23 +373,45 @@ def main():
     known = decoder.source_log(source_csv)
     groups = []
     for group in args.groups:
+        if group in failures:
+            continue
         print("Analyzing " + group, flush=True)
-        result = analyze(group, output, helper, known, decoder)
-        print(json.dumps(result), flush=True)
-        groups.append(result)
+        try:
+            result = analyze(group, output, helper, known, decoder)
+            groups.append(result)
+            if not result["steady_after_first_second"]:
+                failures[group] = "no verified steady-state timestamps; check the captured monitor"
+            if args.series == "nvenc":
+                swatches = swatch_report(args.ffmpeg, output / (group + ".nut"))
+                result["limited_bt709_swatches"] = swatches
+                if not swatches["passed"]:
+                    failures[group] = "decoded values failed the limited BT.709 color check"
+            print(json.dumps(result), flush=True)
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
+            failures[group] = f"analysis: {error}"
+    notes = []
+    if args.series == "nvenc":
+        notes = ["Explicit BT.709 limited luma conversion is only guaranteed for the CPU reference. "
+                 "Candidate stream tags are not proof of actual GPU matrix/range. The eight-patch check "
+                 "detects common SDR mismatches on the first decoded frame; it is not a driver-wide guarantee.",
+                 "Compare only if both paths used the same physical NVIDIA GPU and matching output/desktop mode."]
+    quality = "AMF balanced" if args.series == "amf" else "NVENC P4 ULL"
     report = {"scope": "source paint start -> complete NUT AU observed in FFmpeg stdout; no network, TV, panel or physical input",
-              "configuration": "2560x1440 60fps HEVC AMF balanced 30Mbps; desktop refresh unchanged",
+              "configuration": f"2560x1440 60fps HEVC {quality} 30Mbps; desktop refresh unchanged",
+              "capture_adapter": args.adapter, "monitor": args.monitor, "pattern_monitor": pattern_monitor,
+              "nvenc_gpu_cpu_input": args.nvenc_gpu if args.series == "nvenc" else None,
               "qpc_epoch_check": qpc,
               "measurement_notes": ["NUT frame ends identified offline by the production Rust parser, one input byte at a time",
                   "End offsets map to realtime chunk read-completion QPC; includes OS pipe/reader scheduling",
                   "No online frame decode, disk writes, or NUT parsing in capture reader",
                   "Every accepted source timestamp passes CRC, exact source CSV membership and both complementary stripes",
                   "No B frames: verified decoded frame order matches complete NUT packet order",
-                  "Sequential comparison, changing barcode time bits; not a controlled high-load game benchmark"],
-              "groups": groups}
+                  "Sequential comparison, changing barcode time bits; not a controlled high-load game benchmark"] + notes,
+              "groups": groups, "failed_groups": failures}
     (output / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     print("Report: " + str(output / "report.json"), flush=True)
+    return 1 if failures else 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
