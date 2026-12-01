@@ -45,7 +45,8 @@ final class StreamSession implements AutoCloseable {
     private volatile long receivedBytes, invalidPackets;
     private volatile double networkRttMs = Double.NaN;
     private final VideoPacketStats packetStats = new VideoPacketStats();
-    private long previousBytes, previousFrames, previousAssembled, previousStatsNs = System.nanoTime();
+    private long previousBytes, previousAssembled, previousStatsNs = System.nanoTime();
+    private DecoderCounters.Snapshot previousDecode = DecoderCounters.Snapshot.EMPTY;
 
     StreamSession(Config config, Surface surface, Listener listener) {
         this.config = config; this.surface = surface; this.listener = listener;
@@ -163,14 +164,14 @@ final class StreamSession implements AutoCloseable {
     String stats() {
         long now = System.nanoTime(), bytes = receivedBytes;
         VideoDecoder video = decoder;
-        long frames = video == null ? 0 : video.rendered;
+        DecoderCounters.Snapshot decoded = video == null ? DecoderCounters.Snapshot.EMPTY : video.counters();
+        DecoderCounters.Snapshot window = decoded.since(previousDecode);
         VideoAssembler assembly = assembler;
         long assembled = assembly == null ? 0 : assembly.delivered;
         double seconds = Math.max(0.001, (now - previousStatsNs) / 1e9);
         double mbps = (bytes - previousBytes) * 8 / seconds / 1e6;
-        double fps = (frames - previousFrames) / seconds;
         double assembledFps = (assembled - previousAssembled) / seconds;
-        previousBytes = bytes; previousFrames = frames; previousAssembled = assembled; previousStatsNs = now;
+        previousBytes = bytes; previousDecode = decoded; previousAssembled = assembled; previousStatsNs = now;
         AudioPlayer player = audio;
         AudioJitter audioJitter = jitter;
         VideoPacketStats.Snapshot packets = packetStats.snapshot();
@@ -186,12 +187,14 @@ final class StreamSession implements AutoCloseable {
                 : String.format(Locale.US, "等送解码 %.1f ms · 解码至提交 %.1f ms（最近帧）",
                         decode.inputWaitMs, decode.codecOutputMs);
         return String.format(Locale.US,
-                "HEVC  %d × %d  ·  目标 60 fps\n组帧 %.1f / 提交 %.1f fps  ·  %.1f Mbps\n网络往返 RTT %s\n%s\n%s\n视频分片丢包 %s（累计 / FEC 前）\nFEC 恢复 %d  ·  视频断续 %d  ·  队列丢帧 %d\n音频断续 %d  ·  播放重置 %d  ·  缓冲 %.0f ms\n无效数据包 %d\n丢包仅统计已见帧；延迟非端到端",
+                "HEVC  %d × %d  ·  目标 60 fps\n组帧 %.1f / 入解 %.1f / 解出 %.1f / 提交 %.1f fps\n解码器 %s  ·  %.1f Mbps  ·  RTT %s\n近期：丢旧画面 %d · 等关键帧跳过 %d · 刷新解码 %d\n近期：输入队列满 %d · 等输入超时 %d\n%s\n%s\n视频分片丢包 %s（累计 / FEC 前）\nFEC 恢复 %d  ·  视频断续 %d\n音频断续 %d  ·  播放重置 %d  ·  缓冲 %.0f ms\n无效数据包 %d\n丢包仅统计已见帧；延迟非端到端",
                 video == null || video.outputWidth == 0 ? config.width : video.outputWidth,
                 video == null || video.outputHeight == 0 ? config.height : video.outputHeight,
-                assembledFps, fps, mbps, rtt, decodeTiming, surfaceTiming, loss,
+                assembledFps, window.inputs / seconds, window.outputs() / seconds, window.submitted / seconds,
+                video == null ? "初始化中" : video.codecName, mbps, rtt, window.coalesced, window.keySkips,
+                window.flushes, window.queueFull, window.inputTimeouts, decodeTiming, surfaceTiming, loss,
                 assembly == null ? 0 : assembly.recovered, assembly == null ? 0 : assembly.lost,
-                video == null ? 0 : video.queueDrops, audioJitter == null ? 0 : audioJitter.gaps,
+                audioJitter == null ? 0 : audioJitter.gaps,
                 player == null ? 0 : player.resets, player == null ? 0 : player.bufferFrames / 48.0,
                 invalidPackets);
     }

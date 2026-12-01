@@ -75,7 +75,7 @@ final class VideoDecoder implements AutoCloseable {
     private volatile boolean running = true;
     private boolean awaitingKey = true;
     private volatile int generation;
-    volatile long rendered, queueDrops;
+    private final DecoderCounters counters = new DecoderCounters();
     volatile DecodeTiming decodeTiming;
     volatile int outputWidth, outputHeight;
     final String codecName;
@@ -136,11 +136,18 @@ final class VideoDecoder implements AutoCloseable {
     }
 
     synchronized void offer(VideoAssembler.Frame frame) {
-        if (!running || (awaitingKey && !frame.key)) return;
+        if (!running) return;
+        if (awaitingKey && !frame.key) {
+            counters.keySkip();
+            return;
+        }
         if (queue.remainingCapacity() == 0) {
-            queueDrops++;
+            counters.queueFull();
             gap();
-            if (!frame.key) return;
+            if (!frame.key) {
+                counters.keySkip();
+                return;
+            }
         }
         boolean reset = awaitingKey;
         awaitingKey = false;
@@ -168,7 +175,11 @@ final class VideoDecoder implements AutoCloseable {
                     }
                 }
                 if (work == null || work.generation != generation) continue;
-                if (work.reset && codecHasInput) { codec.flush(); submitted.clear(); }
+                if (work.reset && codecHasInput) {
+                    codec.flush();
+                    counters.flushed();
+                    submitted.clear();
+                }
                 // Do not flush a freshly started decoder before its first parameter sets.
                 codecGeneration = work.generation;
                 long deadline = System.nanoTime() + 20_000_000L;
@@ -176,7 +187,11 @@ final class VideoDecoder implements AutoCloseable {
                 while ((input = codec.dequeueInputBuffer(1000)) < 0 && running && work.generation == generation && System.nanoTime() < deadline)
                     drain(info, submitted, 0, codecGeneration);
                 if (!running) break;
-                if (input < 0) { queueDrops++; gap(); continue; }
+                if (input < 0) {
+                    counters.inputTimeout();
+                    gap();
+                    continue;
+                }
                 ByteBuffer buffer = codec.getInputBuffer(input);
                 if (buffer == null || buffer.capacity() < work.frame.bytes.length)
                     throw new IllegalStateException("HEVC 访问单元超过电视解码输入缓冲区");
@@ -187,6 +202,7 @@ final class VideoDecoder implements AutoCloseable {
                 submitted.put(work.frame.pts, new Submission(work.frame.receivedNs, System.nanoTime()));
                 while (submitted.size() > 64) submitted.remove(submitted.keySet().iterator().next());
                 codec.queueInputBuffer(input, 0, work.frame.bytes.length, work.frame.pts, 0);
+                counters.input();
                 codecHasInput = true;
             }
         } catch (Exception ex) {
@@ -203,7 +219,7 @@ final class VideoDecoder implements AutoCloseable {
     }
 
     private void drain(MediaCodec.BufferInfo info, LinkedHashMap<Long, Submission> submitted, long timeoutUs, int codecGeneration) {
-        int latest = -1;
+        int latest = -1, coalesced = 0;
         long latestPts = 0;
         while (running) {
             int index = codec.dequeueOutputBuffer(info, timeoutUs);
@@ -219,12 +235,19 @@ final class VideoDecoder implements AutoCloseable {
             if ((info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0 || codecGeneration != generation) {
                 codec.releaseOutputBuffer(index, false); submitted.remove(info.presentationTimeUs); continue;
             }
-            if (latest >= 0) { codec.releaseOutputBuffer(latest, false); submitted.remove(latestPts); }
+            if (latest >= 0) {
+                codec.releaseOutputBuffer(latest, false);
+                submitted.remove(latestPts);
+                coalesced++;
+            }
             latest = index; latestPts = info.presentationTimeUs;
         }
         if (latest >= 0) {
             if (codecGeneration != generation) {
-                codec.releaseOutputBuffer(latest, false); submitted.remove(latestPts); return;
+                codec.releaseOutputBuffer(latest, false);
+                submitted.remove(latestPts);
+                if (coalesced > 0) counters.outputBatch(coalesced, false);
+                return;
             }
             // Wire PTS belongs to the PC session, not the TV's monotonic clock. A remote
             // timestamp outside SurfaceView's 1 s scheduling window disables frame drops.
@@ -234,9 +257,11 @@ final class VideoDecoder implements AutoCloseable {
             trackRelease(latestPts, input == null ? null : input.assembledNs, releaseNs, codecGeneration);
             codec.releaseOutputBuffer(latest, releaseNs);
             if (input != null) decodeTiming = new DecodeTiming(input, releaseNs);
-            rendered++;
+            counters.outputBatch(coalesced, true);
         }
     }
+
+    DecoderCounters.Snapshot counters() { return counters.snapshot(); }
 
     private void trackRelease(long pts, Long arrivalNs, long releaseNs, int codecGeneration) {
         synchronized (renderLock) {

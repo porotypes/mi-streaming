@@ -46,3 +46,19 @@ tasks.register('compileAudioPlayerTest', JavaCompile) {
     sourceCompatibility = '17'
     targetCompatibility = '17'
 }
+
+// Host-side verification of the diagnostic counters; no Android runtime needed.
+tasks.register('decoderCountersTest', JavaExec) {
+    dependsOn 'compileDecoderCountersTest'
+    classpath = files(layout.buildDirectory.dir('decoder-counters-test'))
+    mainClass = 'dev.mistream.tv.DecoderCountersTest'
+}
+tasks.register('compileDecoderCountersTest', JavaCompile) {
+    source = files('src/main/java/dev/mistream/tv/DecoderCounters.java',
+            'src/test/java/dev/mistream/tv/DecoderCountersTest.java')
+    classpath = files()
+    destinationDirectory = layout.buildDirectory.dir('decoder-counters-test')
+    options.encoding = 'UTF-8'
+    sourceCompatibility = '17'
+    targetCompatibility = '17'
+}
