@@ -151,7 +151,7 @@ cd mi-streaming
 - `-DirectoryOnly`：仅生成目录包；运行该目录包需要已安装的 WebView2 Runtime。
 - `-Force`：替换已有的 `artifacts/MiStreaming` 打包目录。
 
-构建脚本生成的 APK 使用 Android debug 签名。正式分发请配置自己的发布签名，并遵循[第三方组件的许可要求](THIRD_PARTY.md)。
+构建脚本生成的 APK 使用 Android debug 签名。[给已安装的电视测试新包前，先核对签名](docs/validation.md#电视端测试包的覆盖安装检查)。正式分发请配置自己的发布签名，并遵循[第三方组件的许可要求](THIRD_PARTY.md)。
 
 ## 命令行与诊断
 
@@ -253,7 +253,7 @@ Pop-Location
 cargo test --workspace --locked
 
 Push-Location android
-.\gradlew.bat :app:protocolTest :app:audioPlayerTest :app:assembleDebug :app:lintDebug
+.\gradlew.bat :app:protocolTest :app:audioPlayerTest :app:decoderCountersTest :app:decoderRecoveryTest :app:assembleDebug :app:lintDebug
 Pop-Location
 ```
 

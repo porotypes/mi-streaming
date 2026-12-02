@@ -303,3 +303,28 @@ MediaCodec 假实现精确控制输入缓冲返回顺序。旧输入等待期间
 新关键帧，随后让旧等待返回负值；验证新关键帧及其后续帧仍进解码器、旧等待
 不算超时。另验证同一代的真实等待超时仍会清队列、跳过依赖帧并在关键帧恢复。
 这个测试不包含厂商固件、Surface 或真机延迟。
+
+### 电视端测试包的覆盖安装检查
+
+桌面端的自动启动会对 `dev.mistream.tv` 运行 `adb install -r`，不是只启动现有 APK。
+默认 debug 签名来自构建环境。单独验证新包签名有效，不能说明电视能在保留旧设置的
+情况下覆盖安装。
+
+1. 优先在原先的签名环境构建。拿到电视当前版本对应的旧 APK 和候选新 APK；如果无法
+   确定手头旧包就是电视当前版本，可通过已授权的 ADB 对正确设备执行
+   `adb -s <设备序列号> shell pm path dev.mistream.tv`，再用
+   `adb -s <设备序列号> pull <返回的APK路径>` 取已安装的 APK（路径不含 `package:` 前缀；
+   如果有多个 split，取 base APK）。这两步不安装、不移除应用。
+2. 用 Android SDK Build Tools 自带的 [apksigner](https://developer.android.com/tools/apksigner)
+   分别验证两份 APK（Windows 上可用 `apksigner.bat`，不在 PATH 时使用完整路径）：
+
+   ```powershell
+   apksigner verify --print-certs .\installed-tv.apk
+   apksigner verify --print-certs .\artifacts\mi-stream-tv-debug.apk
+   ```
+
+3. 两次验证都成功后，比对 `Signer #1 certificate SHA-256 digest`（签名证书指纹，
+   不是 APK 文件哈希）。对于项目默认的单签名 debug 包，如果不一致，不要启动候选
+   桌面包的自动安装；回原签名环境重建，也不要为了试装卸载现有电视应用或清空数据。
+   如果拿不到旧包，则保留“覆盖兼容性未验证”的结论。指纹一致也仅说明签名这项检查
+   通过，不代替设备上的覆盖安装和串流验证。
