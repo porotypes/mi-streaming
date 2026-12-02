@@ -62,19 +62,25 @@ impl VideoQueue {
     pub fn pop(&self) -> Option<Frame> {
         let mut state = self.state.lock().unwrap();
         loop {
-            if let Some((time, frame)) = state.frames.pop_front() {
-                if time.elapsed() <= MAX_AGE {
-                    return Some(frame);
-                }
-                state.dropped += 1 + state.frames.len() as u64;
-                state.frames.clear();
-                state.waiting_for_keyframe = true;
+            if let Some(frame) = Self::take_ready(&mut state, Instant::now()) {
+                return Some(frame);
             }
             if state.closed {
                 return None;
             }
             state = self.ready.wait(state).unwrap();
         }
+    }
+
+    fn take_ready(state: &mut State, now: Instant) -> Option<Frame> {
+        let (time, frame) = state.frames.pop_front()?;
+        if now.duration_since(time) <= MAX_AGE {
+            return Some(frame);
+        }
+        state.dropped += 1 + state.frames.len() as u64;
+        state.frames.clear();
+        state.waiting_for_keyframe = true;
+        None
     }
 
     pub fn close(&self) {
@@ -103,6 +109,117 @@ mod tests {
             data: vec![0],
         }
     }
+    /// Fake clock, real queue lifetime/overflow rules, frame packetizer and Pacer.
+    /// An 80 Mbps configured ceiling is independent of the modeled UDP drain.
+    /// All emitted packets are "delivered"; no codec, radio or TV is simulated.
+    fn replay_startup(
+        drain_mbps: u32,
+        isolated_stall_ms: u64,
+        startup_bytes: usize,
+        mode: stream_protocol::BurstFec,
+    ) -> (Vec<u32>, u64, Duration, Duration) {
+        let start = Instant::now();
+        let q = VideoQueue::default();
+        let mut p = crate::Pacer::new(80);
+        p.deadline = start;
+        let total_frames = 40;
+        let at = |id: u32| start + Duration::from_nanos(u64::from(id) * 1_000_000_000 / 60);
+        let mut produced = 0;
+        let mut now = start;
+        let mut push_due = |now: Instant| {
+            while produced < total_frames && at(produced) <= now {
+                let mut f = frame(produced, produced % 30 == 0);
+                f.data.resize(
+                    match produced {
+                        0 => startup_bytes,
+                        30 => 60_000,
+                        _ => 50_000,
+                    },
+                    42,
+                );
+                q.push_at(f, at(produced));
+                produced += 1;
+            }
+            (produced < total_frames).then(|| at(produced))
+        };
+        let mut sent = Vec::new();
+        let mut startup_send = Duration::ZERO;
+        let mut resume_send = Duration::ZERO;
+        loop {
+            let next = push_due(now);
+            let pending = {
+                // Do not use the condvar; the fake clock supplies the next arrival event.
+                let mut state = q.state.lock().unwrap();
+                VideoQueue::take_ready(&mut state, now)
+            };
+            let Some(f) = pending else {
+                if let Some(next) = next {
+                    now = next;
+                    continue;
+                }
+                break;
+            };
+            let mut packet_n = 0;
+            let begun = now;
+            stream_protocol::write_packets_with_burst_fec(&f, true, mode, |packet| {
+                now += p.reserve(packet.len(), now);
+                if f.frame_id == 0 && packet_n == 80 {
+                    now += Duration::from_millis(isolated_stall_ms);
+                }
+                // Model send() blocking until the link can drain this datagram.
+                // This is not a claim about the actual Windows UDP buffer.
+                now += Duration::from_secs_f64(
+                    packet.len() as f64 / (f64::from(drain_mbps) * 125_000.0),
+                );
+                packet_n += 1;
+                push_due(now);
+                Ok(())
+            })
+            .unwrap();
+            if f.frame_id == 0 {
+                startup_send = now - begun;
+            }
+            if f.frame_id == 30 {
+                resume_send = now - start;
+            }
+            sent.push(f.frame_id);
+        }
+        (sent, q.dropped(), startup_send, resume_send)
+    }
+
+    #[test]
+    fn paced_startup_idr_exposes_zero_loss_queue_cliff() {
+        use stream_protocol::BurstFec::{Keyframes, Off, Video};
+        let cases = [
+            (80, 0, 485_144, true),
+            (65, 0, 485_144, true),
+            (60, 0, 485_144, false),
+            (80, 20, 485_144, false),
+            (60, 5, 400_000, true),
+        ];
+        for (drain, stall, startup_bytes, intact) in cases {
+            for mode in [Off, Keyframes, Video] {
+                let (sent, drops, startup, resume) =
+                    replay_startup(drain, stall, startup_bytes, mode);
+                let ids: Vec<u32> = if intact {
+                    (0..40).collect()
+                } else {
+                    std::iter::once(0).chain(30..40).collect()
+                };
+                eprintln!(
+                    "drain={drain} stall={stall} bytes={startup_bytes} fec={mode:?} first_idr_us={} next_idr_complete_us={} sent={} host_drops={drops}",
+                    startup.as_micros(),
+                    resume.as_micros(),
+                    sent.len()
+                );
+                assert_eq!(sent, ids, "drain={drain}, stall={stall}, FEC={mode:?}");
+                assert_eq!(drops, if intact { 0 } else { 29 });
+                assert!((50..=71).contains(&startup.as_millis()));
+                assert!((500..520).contains(&resume.as_millis()));
+            }
+        }
+    }
+
     #[test]
     fn slow_network_never_blocks_capture_and_resumes_only_at_idr() {
         let q = VideoQueue::default();
