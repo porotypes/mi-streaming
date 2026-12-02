@@ -21,3 +21,5 @@ ffmpeg -y -hide_banner -loglevel error -f lavfi -i testsrc2=size=2560x1440:rate=
   -x265-params 'log-level=error:pools=2:frame-threads=1:repeat-headers=1:aud=1:keyint=30:min-keyint=30:scenecut=0:bframes=0' \
   -f hevc "$out/fixed-1440p60.hevc"
 python3 "$here/burst_fec.py" "$out" "$repo"
+
+python3 "$here/repair_compare.py" "$out"

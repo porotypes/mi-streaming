@@ -132,9 +132,7 @@ pub fn parse_packet(data: &[u8]) -> Result<Packet<'_>, ProtocolError> {
         return Err(ProtocolError::InvalidFragment);
     }
     if flags & FLAG_PARITY != 0 {
-        let odd = flags & FLAG_KEYFRAME != 0
-            && fragment_count >= 2
-            && fragment_index == fragment_count + 1;
+        let odd = fragment_count >= 2 && fragment_index == fragment_count + 1;
         if (fragment_index != fragment_count && !odd) || payload_size != PAYLOAD_SIZE {
             return Err(ProtocolError::InvalidFragment);
         }
@@ -182,16 +180,23 @@ pub fn write_packets(
     parity: bool,
     send: impl FnMut(&[u8]) -> io::Result<()>,
 ) -> io::Result<()> {
-    write_packets_with_burst_fec(frame, parity, false, send)
+    write_packets_with_burst_fec(frame, parity, BurstFec::Off, send)
 }
 
-/// With burst FEC enabled, a multi-fragment keyframe gets one extra parity
-/// datagram (odd fragments only). Together with the normal all-fragment parity
-/// this repairs two missing fragments of opposite index parity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BurstFec {
+    Off,
+    Keyframes,
+    Video,
+}
+
+/// With burst FEC enabled, a protected multi-fragment frame gets one extra
+/// parity datagram (odd fragments only). Together with the normal all-fragment
+/// parity this repairs two missing fragments of opposite index parity.
 pub fn write_packets_with_burst_fec(
     frame: &Frame,
     parity: bool,
-    burst_fec: bool,
+    burst_fec: BurstFec,
     mut send: impl FnMut(&[u8]) -> io::Result<()>,
 ) -> io::Result<()> {
     validate_frame(frame).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
@@ -208,7 +213,13 @@ pub fn write_packets_with_burst_fec(
     datagram[24..32].copy_from_slice(&frame.pts_us.to_be_bytes());
     datagram[32..36].copy_from_slice(&(frame.data.len() as u32).to_be_bytes());
     let use_parity = parity && frame.kind == Kind::Video;
-    let extra = use_parity && burst_fec && frame.keyframe && count > 1;
+    let extra = use_parity
+        && count > 1
+        && match burst_fec {
+            BurstFec::Off => false,
+            BurstFec::Keyframes => frame.keyframe,
+            BurstFec::Video => true,
+        };
     let mut xor = [0_u8; PAYLOAD_SIZE];
     let mut odd = [0_u8; PAYLOAD_SIZE];
     for (index, fragment) in frame.data.chunks(PAYLOAD_SIZE).enumerate() {
@@ -628,7 +639,7 @@ mod tests {
         };
         let baseline = packetize(&original, true).unwrap();
         let mut packets = Vec::new();
-        write_packets_with_burst_fec(&original, true, true, |p| {
+        write_packets_with_burst_fec(&original, true, BurstFec::Keyframes, |p| {
             packets.push(p.to_vec());
             Ok(())
         })
@@ -638,7 +649,7 @@ mod tests {
         assert_eq!(packets.len(), baseline.len() + 1);
         assert!(parse_packet(&packets[count + 1]).unwrap().odd_parity());
         let mut invalid = packets[count + 1].clone();
-        invalid[7] &= !(FLAG_KEYFRAME as u8);
+        invalid[21] += 1;
         assert!(parse_packet(&invalid).is_err());
         for (omitted, success) in [
             (vec![0, 1], true),
@@ -676,7 +687,7 @@ mod tests {
                 ..original.clone()
             };
             let mut n = 0;
-            write_packets_with_burst_fec(&f, true, true, |_| {
+            write_packets_with_burst_fec(&f, true, BurstFec::Keyframes, |_| {
                 n += 1;
                 Ok(())
             })

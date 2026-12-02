@@ -73,7 +73,7 @@ def parse_packet(data: bytes) -> Packet:
     if count != math.ceil(size / PAYLOAD) or length != len(data) - HEADER.size:
         raise ValueError("invalid fragment count or length")
     if flags & 2:
-        odd = bool(flags & 1) and count >= 2 and idx == count + 1
+        odd = count >= 2 and idx == count + 1
         if (idx != count and not odd) or length != PAYLOAD:
             raise ValueError("invalid parity fragment")
     elif idx >= count or length != min(PAYLOAD, size - idx * PAYLOAD):

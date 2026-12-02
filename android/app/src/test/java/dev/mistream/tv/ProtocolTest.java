@@ -85,7 +85,10 @@ public final class ProtocolTest {
         check(Wire.parse(parity, parity.length, SESSION).oddParity(), "odd-only parity uses index count+1");
         byte[] notKey = parity.clone();
         notKey[7] = (byte) Wire.PARITY;
-        check(Wire.parse(notKey, notKey.length, SESSION) == null, "odd parity accepted only on keyframes");
+        check(Wire.parse(notKey, notKey.length, SESSION).oddParity(),
+                "updated TV also accepts odd parity on protected P frames");
+        put16(notKey, 20, count + 2);
+        check(Wire.parse(notKey, notKey.length, SESSION) == null, "invalid parity index rejected");
         ps.add(parity);
         for (int[] omitted : new int[][]{{0, 1}, {2, 3}, {1, count}, {0, count + 1},
                                          {0, 2}, {0, 1, count}, {0, 1, count + 1}}) {

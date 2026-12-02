@@ -214,9 +214,13 @@ Remove-Item Env:MI_STREAM_NVENC_PRESET
 无界面服务使用 `Ctrl+C` 退出。`--no-browser` 可保留本地控制接口而不打开浏览器。
 
 
-同一关键帧连续丢两个 UDP 分片时，可用新版电视端搭配主机参数 `--keyframe-burst-fec`，或设置
-`$env:MI_STREAM_KEYFRAME_BURST_FEC = 'true'` 后启动。关闭后恢复原协议行为；默认关闭。
-每个多分片关键帧只额外发送 1 个校验包，不调整分辨率或码率。详见[协议及边界](docs/protocol.md)。
+Wi‑Fi 连续丢两个 UDP 分片时，可在新版主机和电视端使用额外校验。默认关闭，不修改分辨率、目标码率或编码参数。
+
+- `--keyframe-burst-fec`：仅保护多分片关键帧；桌面启动也可通过 `$env:MI_STREAM_KEYFRAME_BURST_FEC = 'true'` 启用。
+- `--video-burst-fec`：同时保护普通帧；也可用 `$env:MI_STREAM_VIDEO_BURST_FEC = 'true'`。若两项都设置，使用此档。每个多分片视频帧最多多一个 1200 字节 UDP 包，60 fps 时上限 **0.576 Mbps**（不含 IP/UDP 及 Wi‑Fi 头）。
+
+详见[协议及边界](docs/protocol.md)和[1440p60 对比](docs/validation.md#普通帧连续丢包主动校验-vs-限时补发)。
+
 
 ## 工作原理
 

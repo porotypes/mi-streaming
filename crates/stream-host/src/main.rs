@@ -22,7 +22,9 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use stream_protocol::{Frame, Kind, NutAccessUnitParser, write_packets, write_packets_with_burst_fec};
+use stream_protocol::{
+    BurstFec, Frame, Kind, NutAccessUnitParser, write_packets, write_packets_with_burst_fec,
+};
 
 fn random_u64() -> Result<u64> {
     let mut b = [0u8; 8];
@@ -400,7 +402,13 @@ fn run_session(
         udp.clone(),
     );
     let pace = cli.pace_mbps;
-    let burst_fec = cli.keyframe_burst_fec;
+    let burst_fec = if cli.video_burst_fec {
+        BurstFec::Video
+    } else if cli.keyframe_burst_fec {
+        BurstFec::Keyframes
+    } else {
+        BurstFec::Off
+    };
     let sender = thread::spawn(move || -> Result<()> {
         let mut pacer = Pacer::new(pace);
         while let Some(f) = send_queue.pop() {

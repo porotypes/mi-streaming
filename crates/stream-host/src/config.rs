@@ -46,6 +46,9 @@ pub struct Cli {
     /// Add one parity packet per multi-fragment IDR to protect against adjacent fragment loss.
     #[arg(long, env = "MI_STREAM_KEYFRAME_BURST_FEC", global = true)]
     pub keyframe_burst_fec: bool,
+    /// Protect multi-fragment P frames too; default off to preserve Wi-Fi headroom.
+    #[arg(long, env = "MI_STREAM_VIDEO_BURST_FEC", global = true)]
+    pub video_burst_fec: bool,
     /// UDP burst pacing ceiling; 80 fits typical 100 Mbps TV Ethernet
     #[arg(long, default_value_t = 80, global = true, value_parser=clap::value_parser!(u32).range(20..=900))]
     pub pace_mbps: u32,
