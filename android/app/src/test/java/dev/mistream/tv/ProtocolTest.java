@@ -21,6 +21,7 @@ public final class ProtocolTest {
     public static void main(String[] args) {
         crossLanguageHeader();
         fecEveryPosition();
+        burstParity();
         orderedDeadlineAndRecovery();
         immediateKeyRecovery();
         pacedKeyframes();
@@ -69,6 +70,38 @@ public final class ProtocolTest {
         offer(assembler, ps.get(0), 2); offer(assembler, ps.get(3), 2);
         offer(assembler, packets(new byte[]{8}, 1, false, Wire.VIDEO).get(0), 3);
         check(sink.frames.size() == 3 && Arrays.equals(frame, sink.frames.get(2).bytes), "duplicate parity cannot corrupt blocked recovered frame");
+    }
+    private static void burstParity() {
+        byte[] frame = new byte[Wire.PAYLOAD * 3 + 7];
+        new Random(122).nextBytes(frame);
+        List<byte[]> ps = packets(frame, 0, true, Wire.VIDEO);
+        int count = ps.size() - 1;
+        byte[] odd = new byte[Wire.PAYLOAD];
+        for (int i = 1; i < count; i += 2) {
+            byte[] data = ps.get(i);
+            for (int n = Wire.HEADER; n < data.length; n++) odd[n - Wire.HEADER] ^= data[n];
+        }
+        byte[] parity = packet(odd, 0, Wire.VIDEO, Wire.KEY | Wire.PARITY, count + 1, count, frame.length);
+        check(Wire.parse(parity, parity.length, SESSION).oddParity(), "odd-only parity uses index count+1");
+        byte[] notKey = parity.clone();
+        notKey[7] = (byte) Wire.PARITY;
+        check(Wire.parse(notKey, notKey.length, SESSION) == null, "odd parity accepted only on keyframes");
+        ps.add(parity);
+        for (int[] omitted : new int[][]{{0, 1}, {2, 3}, {1, count}, {0, count + 1},
+                                         {0, 2}, {0, 1, count}, {0, 1, count + 1}}) {
+            VideoSink sink = new VideoSink();
+            VideoAssembler rx = new VideoAssembler(sink);
+            for (int i = ps.size() - 1; i >= 0; i--) {
+                final int index = i;
+                if (Arrays.stream(omitted).anyMatch(n -> n == index)) continue;
+                offer(rx, ps.get(i), 1);
+                offer(rx, ps.get(i), 2); // reordering and duplicate parity
+            }
+            boolean pass = omitted.length == 2 && omitted[1] != 2;
+            check(sink.frames.size() == (pass ? 1 : 0), "burst protection does not guess");
+            check(rx.recovered == (pass ? 1 : 0), "recovery counted per completed frame");
+            if (pass) check(Arrays.equals(frame, sink.frames.get(0).bytes), "burst repair is byte exact");
+        }
     }
     private static void orderedDeadlineAndRecovery() {
         VideoSink sink = new VideoSink(); VideoAssembler assembler = new VideoAssembler(sink);

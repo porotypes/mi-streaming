@@ -93,6 +93,10 @@ impl Packet<'_> {
     pub fn parity(&self) -> bool {
         self.flags & FLAG_PARITY != 0
     }
+
+    pub fn odd_parity(&self) -> bool {
+        self.parity() && self.fragment_index.checked_sub(self.fragment_count) == Some(1)
+    }
 }
 
 /// Validate every field before allocating frame storage or indexing a fragment.
@@ -128,7 +132,10 @@ pub fn parse_packet(data: &[u8]) -> Result<Packet<'_>, ProtocolError> {
         return Err(ProtocolError::InvalidFragment);
     }
     if flags & FLAG_PARITY != 0 {
-        if fragment_index != fragment_count || payload_size != PAYLOAD_SIZE {
+        let odd = flags & FLAG_KEYFRAME != 0
+            && fragment_count >= 2
+            && fragment_index == fragment_count + 1;
+        if (fragment_index != fragment_count && !odd) || payload_size != PAYLOAD_SIZE {
             return Err(ProtocolError::InvalidFragment);
         }
     } else {
@@ -173,6 +180,18 @@ fn validate_frame(frame: &Frame) -> Result<(), ProtocolError> {
 pub fn write_packets(
     frame: &Frame,
     parity: bool,
+    send: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    write_packets_with_burst_fec(frame, parity, false, send)
+}
+
+/// With burst FEC enabled, a multi-fragment keyframe gets one extra parity
+/// datagram (odd fragments only). Together with the normal all-fragment parity
+/// this repairs two missing fragments of opposite index parity.
+pub fn write_packets_with_burst_fec(
+    frame: &Frame,
+    parity: bool,
+    burst_fec: bool,
     mut send: impl FnMut(&[u8]) -> io::Result<()>,
 ) -> io::Result<()> {
     validate_frame(frame).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
@@ -189,13 +208,20 @@ pub fn write_packets(
     datagram[24..32].copy_from_slice(&frame.pts_us.to_be_bytes());
     datagram[32..36].copy_from_slice(&(frame.data.len() as u32).to_be_bytes());
     let use_parity = parity && frame.kind == Kind::Video;
+    let extra = use_parity && burst_fec && frame.keyframe && count > 1;
     let mut xor = [0_u8; PAYLOAD_SIZE];
+    let mut odd = [0_u8; PAYLOAD_SIZE];
     for (index, fragment) in frame.data.chunks(PAYLOAD_SIZE).enumerate() {
         datagram[20..22].copy_from_slice(&(index as u16).to_be_bytes());
         datagram[36..38].copy_from_slice(&(fragment.len() as u16).to_be_bytes());
         datagram[HEADER_SIZE..HEADER_SIZE + fragment.len()].copy_from_slice(fragment);
         if use_parity {
             for (out, byte) in xor.iter_mut().zip(fragment) {
+                *out ^= byte;
+            }
+        }
+        if extra && index % 2 != 0 {
+            for (out, byte) in odd.iter_mut().zip(fragment) {
                 *out ^= byte;
             }
         }
@@ -207,6 +233,11 @@ pub fn write_packets(
         datagram[36..38].copy_from_slice(&(PAYLOAD_SIZE as u16).to_be_bytes());
         datagram[HEADER_SIZE..].copy_from_slice(&xor);
         send(&datagram)?;
+        if extra {
+            datagram[20..22].copy_from_slice(&(count + 1).to_be_bytes());
+            datagram[HEADER_SIZE..].copy_from_slice(&odd);
+            send(&datagram)?;
+        }
     }
     Ok(())
 }
@@ -228,7 +259,51 @@ struct Assembly {
     last_progress_us: u64,
     present: Vec<bool>,
     received: usize,
-    parity: Option<Vec<u8>>,
+    parities: [Option<Vec<u8>>; 2],
+}
+
+impl Assembly {
+    fn recover(&mut self) {
+        let missing = self.present.len() - self.received;
+        if missing == 0 || missing > 2 {
+            return;
+        }
+        // Odd-only can solve one missing odd fragment, then the regular
+        // parity can solve the remaining fragment. Never guess if two odd
+        // fragments are missing or no matching parity is available.
+        for stripe in [1, 0] {
+            if self.parities[stripe].is_none()
+                || (stripe == 0 && self.received + 1 != self.present.len())
+            {
+                continue;
+            }
+            let mut missing = self
+                .present
+                .iter()
+                .enumerate()
+                .filter(|&(i, present)| !present && (stripe == 0 || i % 2 == 1))
+                .map(|(i, _)| i);
+            let Some(index) = missing.next() else {
+                continue;
+            };
+            if missing.next().is_some() {
+                continue;
+            }
+            let bytes = self.parities[stripe].as_mut().unwrap();
+            for (i, fragment) in self.frame.data.chunks(PAYLOAD_SIZE).enumerate() {
+                if self.present[i] && (stripe == 0 || i % 2 == 1) {
+                    for (out, byte) in bytes.iter_mut().zip(fragment) {
+                        *out ^= byte;
+                    }
+                }
+            }
+            let start = index * PAYLOAD_SIZE;
+            let end = (start + PAYLOAD_SIZE).min(self.frame.data.len());
+            self.frame.data[start..end].copy_from_slice(&bytes[..end - start]);
+            self.present[index] = true;
+            self.received += 1;
+        }
+    }
 }
 
 /// A bounded fragment assembler. Uses at most eight incomplete frames, each at
@@ -313,7 +388,7 @@ impl Reassembler {
                     last_progress_us: now_us,
                     present: vec![false; packet.fragment_count as usize],
                     received: 0,
-                    parity: None,
+                    parities: [None, None],
                 });
                 self.pending.len() - 1
             }
@@ -326,8 +401,9 @@ impl Reassembler {
             return Err(ProtocolError::ConflictingMetadata);
         }
         if packet.parity() {
-            if assembly.parity.is_none() {
-                assembly.parity = Some(packet.payload.to_vec());
+            let stripe = usize::from(packet.odd_parity());
+            if assembly.parities[stripe].is_none() {
+                assembly.parities[stripe] = Some(packet.payload.to_vec());
                 assembly.last_progress_us = now_us;
             }
         } else {
@@ -341,25 +417,7 @@ impl Reassembler {
                 assembly.last_progress_us = now_us;
             }
         }
-        if assembly.received + 1 == assembly.present.len()
-            && let Some(mut parity) = assembly.parity.take()
-        {
-            let missing = assembly.present.iter().position(|p| !p).unwrap();
-            for (fragment, &present) in assembly.present.iter().enumerate() {
-                if present {
-                    let start = fragment * PAYLOAD_SIZE;
-                    let end = (start + PAYLOAD_SIZE).min(assembly.frame.data.len());
-                    for (out, byte) in parity.iter_mut().zip(&assembly.frame.data[start..end]) {
-                        *out ^= byte;
-                    }
-                }
-            }
-            let start = missing * PAYLOAD_SIZE;
-            let end = (start + PAYLOAD_SIZE).min(assembly.frame.data.len());
-            assembly.frame.data[start..end].copy_from_slice(&parity[..end - start]);
-            assembly.present[missing] = true;
-            assembly.received += 1;
-        }
+        assembly.recover();
         if assembly.received == assembly.present.len() {
             let frame = self.pending.remove(index).unwrap().frame;
             self.remember(identity);
@@ -553,6 +611,77 @@ mod tests {
                 assert_eq!(assembler.push(packet, 1).unwrap(), None);
             }
             assert_eq!(assembler.pending_frames(), 0);
+        }
+    }
+
+    #[test]
+    fn burst_fec_repairs_opposite_stripes_and_preserves_the_legacy_packets() {
+        let original = Frame {
+            kind: Kind::Video,
+            session_id: 1,
+            frame_id: 42,
+            pts_us: 24,
+            keyframe: true,
+            data: (0..PAYLOAD_SIZE * 5 + 7)
+                .map(|n| (n * 67 % 251) as u8)
+                .collect(),
+        };
+        let baseline = packetize(&original, true).unwrap();
+        let mut packets = Vec::new();
+        write_packets_with_burst_fec(&original, true, true, |p| {
+            packets.push(p.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        let count = baseline.len() - 1;
+        assert_eq!(&packets[..baseline.len()], baseline);
+        assert_eq!(packets.len(), baseline.len() + 1);
+        assert!(parse_packet(&packets[count + 1]).unwrap().odd_parity());
+        let mut invalid = packets[count + 1].clone();
+        invalid[7] &= !(FLAG_KEYFRAME as u8);
+        assert!(parse_packet(&invalid).is_err());
+        for (omitted, success) in [
+            (vec![0, 1], true),
+            (vec![4, 5], true),
+            (vec![1, count], true),
+            (vec![0, count + 1], true),
+            (vec![0, 2], false),
+            (vec![0, 1, count], false),
+            (vec![0, 1, count + 1], false),
+        ] {
+            for reversed in [false, true] {
+                let mut rx = Reassembler::new(original.session_id);
+                let mut actual = None;
+                for i in 0..packets.len() {
+                    let index = if reversed { packets.len() - 1 - i } else { i };
+                    if omitted.contains(&index) {
+                        continue;
+                    }
+                    if let Some(frame) = rx.push(&packets[index], i as u64).unwrap() {
+                        assert!(actual.replace(frame).is_none());
+                    }
+                }
+                assert_eq!(
+                    actual,
+                    success.then(|| original.clone()),
+                    "{omitted:?}, reversed {reversed}"
+                );
+            }
+        }
+
+        for data in [vec![5; 7], vec![5; PAYLOAD_SIZE + 7]] {
+            let f = Frame {
+                keyframe: data.len() == 7,
+                data,
+                ..original.clone()
+            };
+            let mut n = 0;
+            write_packets_with_burst_fec(&f, true, true, |_| {
+                n += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(n, packetize(&f, true).unwrap().len());
         }
     }
 

@@ -26,8 +26,9 @@ final class VideoAssembler {
         final boolean key;
         final byte[] data;
         final boolean[] seen;
-        byte[] parity;
+        final byte[][] parities = new byte[2][];
         int received;
+        boolean repaired;
         boolean complete;
         Assembly(Wire.Packet p, long now) {
             id = p.id; pts = p.pts; key = p.key(); firstNs = now; lastNewNs = now;
@@ -59,10 +60,12 @@ final class VideoAssembler {
         } else if (a.pts != p.pts || a.key != p.key() || a.data.length != p.size || a.seen.length != p.count) {
             malformed++; return;
         }
+        if (a.complete) { drain(now); return; }
         if (p.parity()) {
-            if (a.parity == null) {
-                a.parity = new byte[Wire.PAYLOAD];
-                System.arraycopy(p.bytes, Wire.HEADER, a.parity, 0, Wire.PAYLOAD);
+            int stripe = p.oddParity() ? 1 : 0;
+            if (a.parities[stripe] == null) {
+                a.parities[stripe] = new byte[Wire.PAYLOAD];
+                System.arraycopy(p.bytes, Wire.HEADER, a.parities[stripe], 0, Wire.PAYLOAD);
                 a.lastNewNs = now;
             }
         } else if (!a.seen[p.index]) {
@@ -71,20 +74,37 @@ final class VideoAssembler {
             a.received++;
             a.lastNewNs = now;
         }
-        if (a.received == a.seen.length) a.complete = true;
-        else if (!a.complete && a.parity != null && a.received == a.seen.length - 1) {
-            int missing = -1;
-            byte[] recoveredBytes = a.parity;
-            for (int n = 0; n < a.seen.length; n++) {
-                if (!a.seen[n]) { missing = n; continue; }
-                int offset = n * Wire.PAYLOAD, count = Math.min(Wire.PAYLOAD, a.data.length - offset);
-                for (int j = 0; j < count; j++) recoveredBytes[j] ^= a.data[offset + j];
-            }
-            System.arraycopy(recoveredBytes, 0, a.data, missing * Wire.PAYLOAD,
-                    Math.min(Wire.PAYLOAD, a.data.length - missing * Wire.PAYLOAD));
-            a.complete = true; recovered++;
+        if (a.seen.length - a.received <= 2 && a.received < a.seen.length) {
+            recover(a, 1);
+            if (a.received == a.seen.length - 1) recover(a, 0);
+        }
+        if (a.received == a.seen.length) {
+            a.complete = true;
+            if (a.repaired) recovered++;
         }
         drain(now);
+    }
+
+    private static void recover(Assembly a, int stripe) {
+        byte[] repair = a.parities[stripe];
+        if (repair == null) return;
+        int missing = -1, step = stripe == 0 ? 1 : 2;
+        for (int i = stripe; i < a.seen.length; i += step) {
+            if (a.seen[i]) continue;
+            if (missing >= 0) return;
+            missing = i;
+        }
+        if (missing < 0) return;
+        for (int i = stripe; i < a.seen.length; i += step) {
+            if (!a.seen[i]) continue;
+            int offset = i * Wire.PAYLOAD, count = Math.min(Wire.PAYLOAD, a.data.length - offset);
+            for (int j = 0; j < count; j++) repair[j] ^= a.data[offset + j];
+        }
+        int offset = missing * Wire.PAYLOAD;
+        System.arraycopy(repair, 0, a.data, offset, Math.min(Wire.PAYLOAD, a.data.length - offset));
+        a.seen[missing] = true;
+        a.received++;
+        a.repaired = true;
     }
 
     void tick(long now) { drain(now); }

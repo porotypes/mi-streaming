@@ -213,6 +213,11 @@ Remove-Item Env:MI_STREAM_NVENC_PRESET
 
 无界面服务使用 `Ctrl+C` 退出。`--no-browser` 可保留本地控制接口而不打开浏览器。
 
+
+同一关键帧连续丢两个 UDP 分片时，可用新版电视端搭配主机参数 `--keyframe-burst-fec`，或设置
+`$env:MI_STREAM_KEYFRAME_BURST_FEC = 'true'` 后启动。关闭后恢复原协议行为；默认关闭。
+每个多分片关键帧只额外发送 1 个校验包，不调整分辨率或码率。详见[协议及边界](docs/protocol.md)。
+
 ## 工作原理
 
 ```mermaid

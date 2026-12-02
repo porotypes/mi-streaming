@@ -22,7 +22,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use stream_protocol::{Frame, Kind, NutAccessUnitParser, write_packets};
+use stream_protocol::{Frame, Kind, NutAccessUnitParser, write_packets, write_packets_with_burst_fec};
 
 fn random_u64() -> Result<u64> {
     let mut b = [0u8; 8];
@@ -400,6 +400,7 @@ fn run_session(
         udp.clone(),
     );
     let pace = cli.pace_mbps;
+    let burst_fec = cli.keyframe_burst_fec;
     let sender = thread::spawn(move || -> Result<()> {
         let mut pacer = Pacer::new(pace);
         while let Some(f) = send_queue.pop() {
@@ -407,7 +408,7 @@ fn run_session(
                 break;
             }
             let send_started = Instant::now();
-            write_packets(&f, true, |packet| {
+            write_packets_with_burst_fec(&f, true, burst_fec, |packet| {
                 if stop_send.load(Ordering::Relaxed) {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::Interrupted,
