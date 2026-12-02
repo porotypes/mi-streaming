@@ -290,3 +290,8 @@ py scripts/measure-encoder-age.py --series nvenc-vbv --seconds 15 --output artif
 同一 CPU 转色路径、P4、1440p60/HEVC/30 Mbps 和 30 帧 GOP，只改 `bufsize`。需要反向复测时加 `--groups nvenc-cpu-vbv1 nvenc-cpu` 并更换输出目录。报告记录首个 IDR 字节数、稳态 IDR／普通帧的 P95/P99 和峰值，以及验证到的源帧速率和画面变旧的最长间隔。固定源和配置时对比：不要拿单帧 VBV 的样片和双帧 VBV 的另一游戏场景直接比较。
 
 每组输出 `*-sender.csv`：每个完整 AU 的真实主机可用时间（相对第一个 AU，微秒）、字节数及关键帧标志，保留同一次读取交付的突发。在上面的命令中，`--replay-sender` 自动把这份轨迹交给真实主机队列、打包和发送节奏的无丢包模型，扫不同有效排空速率和一次发送暂停。模拟只用原始字节数，不把合成负载字节当作 HEVC 解码结果。对照 `host_drops`、`peak_au_send_us` 和 `max_completion_gap_us` 查看较小缓冲是否能躲过突发反压。真实 Wi‑Fi、电视和游戏画质仍需单独验证；色块／VUI 仅是色彩检查，不衡量运动细节。保持生产默认双帧，不把设置当成硬帧大小上限。
+
+### 不用 NVIDIA，先隔离电视端掉帧
+
+[在原电视 APK 上回放固定 1440p60 HEVC](../scripts/stream-simulation/tv-control.md)。
+可用固定 x265 样片做正对照，另用保存的故障码流对照，不需要修改 APK 或启动生产主机。
