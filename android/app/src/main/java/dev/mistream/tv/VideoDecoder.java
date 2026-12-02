@@ -79,9 +79,11 @@ final class VideoDecoder implements AutoCloseable {
     volatile DecodeTiming decodeTiming;
     volatile int outputWidth, outputHeight;
     final String codecName;
+    private final boolean omitLowLatency, requestedLowLatency;
 
-    VideoDecoder(Surface surface, int width, int height, int fps, Listener listener) throws Exception {
+    VideoDecoder(Surface surface, int width, int height, int fps, boolean omitLowLatency, Listener listener) throws Exception {
         this.listener = listener;
+        this.omitLowLatency = omitLowLatency;
         codecName = chooseDecoder(width, height, fps);
         codec = MediaCodec.createByCodecName(codecName);
         try {
@@ -91,9 +93,10 @@ final class VideoDecoder implements AutoCloseable {
             format.setInteger(MediaFormat.KEY_OPERATING_RATE, fps);
             format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, Wire.MAX_FRAME);
             // KEY_LOW_LATENCY starts at API 30; API 29 must work without it.
-            if (android.os.Build.VERSION.SDK_INT >= 30 && codec.getCodecInfo().getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_HEVC)
-                    .isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency))
-                format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
+            requestedLowLatency = !omitLowLatency && android.os.Build.VERSION.SDK_INT >= 30 &&
+                    codec.getCodecInfo().getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_HEVC)
+                            .isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency);
+            if (requestedLowLatency) format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
             codec.configure(format, surface, null, 0);
             renderThread.start();
             try {
@@ -108,6 +111,11 @@ final class VideoDecoder implements AutoCloseable {
         } catch (Exception ex) { codec.release(); renderThread.quitSafely(); throw ex; }
         worker = new Thread(this::run, "mi-hevc-decode");
         worker.start();
+    }
+
+    String lowLatencyLabel() {
+        if (omitLowLatency) return "兼容测试：不请求低延迟";
+        return requestedLowLatency ? "已请求低延迟" : "低延迟未请求";
     }
 
     static String chooseDecoder(int width, int height, int fps) throws Exception {

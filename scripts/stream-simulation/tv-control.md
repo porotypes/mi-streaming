@@ -61,3 +61,28 @@ python3 scripts/stream-simulation/test-serve-tv.py --seconds 20
 
 自测使用真实回环 TCP/UDP、TV 的 Java 组帧器及 FFmpeg 软件解码；不能代替电视真机、
 无线实测或按键到光子的测量。
+
+## HEVC 低延迟请求：同电视 A / B / A
+
+[Moonlight #1584](https://github.com/moonlight-stream/moonlight-android/issues/1584)
+中有两款设备报告类似的 HEVC 卡顿；这不是 Mi Streaming 已确认的同一故障。
+使用包含“下次手动连接：测试 HEVC 兼容模式”的 APK。A 不勾选，B 勾选，最后
+再跑一次 A。每轮退出串流、重启回放端并重新手动连接，等待新的解码器从样片
+的首个 IDR 启动。选项只影响下一次手动连接，不保存，不影响电脑触发的自动连接。
+B 只省略 `MediaFormat.KEY_LOW_LATENCY`，不传 0，也不更换解码器；A 显示
+“已请求低延迟”才说明两组的请求不同，不能证明驱动确实启用了该模式。
+只在已知签名一致时原地安装测试 APK（`adb install -r`），不要为此卸载已装版本。
+
+三轮使用**同一个样片文件**、相同发送速度和网络路径、相同 Surface、电视显示设置。
+下面生成带动态时间码（秒，三位小数）的样片，不需要系统字体：
+
+```sh
+ffmpeg -hide_banner -loglevel error -f lavfi -i "testsrc=size=2560x1440:rate=60:decimals=3" -frames:v 1200 -an -pix_fmt yuv420p -c:v libx265 -preset ultrafast -tune zerolatency -x265-params "aud=1:repeat-headers=1:keyint=30:min-keyint=30:scenecut=0:bframes=0" -f hevc numbered.hevc
+python3 scripts/stream-simulation/serve-tv.py --bind 192.168.1.23 --sample numbered.hevc --pace-mbps 80
+```
+
+记录电视型号、系统构建、解码器、叠层模式及组帧/入解/解出/提交 FPS。可用手机
+固定拍摄屏幕，只保存有效测试段，数不同时间码和卡住的时长；计数器和 Surface
+回调不是光学证据，也不要把这个测试当成按键到光子测量。只有 A 两轮都复现、B
+明显恢复且发送尾延时和组帧率相当，才值得进一步建立该固件的兼容配置。若固定
+x265 样片无差异，带入同一份故障 NVENC 样片重跑，不能据此排除所有固件交互问题。

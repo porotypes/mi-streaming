@@ -42,7 +42,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private TextView error, status, stats;
     private EditText host, port, token;
     private Spinner resolution, bitrate, statsCorner;
-    private CheckBox audio, statsEnabled;
+    private CheckBox audio, statsEnabled, testOmitDecoderLowLatency;
     private Button connect;
     private SharedPreferences preferences;
     private StreamSession session;
@@ -126,10 +126,15 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         statsEnabled.setOnCheckedChangeListener((button, checked) -> statsCorner.setEnabled(checked));
         overlayOptions.addView(statsCorner, new LinearLayout.LayoutParams(dp(130), dp(40)));
         form.addView(overlayOptions, new LinearLayout.LayoutParams(-1, -2));
+        testOmitDecoderLowLatency = new CheckBox(this);
+        testOmitDecoderLowLatency.setText("下次手动连接：测试 HEVC 兼容模式");
+        testOmitDecoderLowLatency.setTextColor(MUTED); testOmitDecoderLowLatency.setTextSize(13);
+        testOmitDecoderLowLatency.setButtonTintList(ColorStateList.valueOf(ACCENT));
+        form.addView(testOmitDecoderLowLatency, new LinearLayout.LayoutParams(-1, dp(36)));
         connect = new Button(this); connect.setText("开始串流  →"); connect.setTextSize(16); connect.setAllCaps(false);
         connect.setTypeface(null, Typeface.BOLD); connect.setBackground(buttonBackground());
         connect.setTextColor(new ColorStateList(new int[][]{new int[]{android.R.attr.state_focused}, new int[]{}}, new int[]{BACKGROUND, TEXT}));
-        form.addView(connect, margins(-1, dp(45), 0, 5, 0, 0)); connect.setOnClickListener(v -> connect());
+        form.addView(connect, margins(-1, dp(45), 0, 5, 0, 0)); connect.setOnClickListener(v -> connect(true));
 
         LinearLayout info = new LinearLayout(this); info.setOrientation(LinearLayout.VERTICAL); info.setPadding(dp(22), dp(20), dp(22), dp(20));
         info.setBackground(shape(PANEL, 0, 0));
@@ -188,7 +193,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         if (!pendingAutoStart || !foreground || session != null || closingSessions != 0 || !surface.getHolder().getSurface().isValid()) return;
         pendingAutoStart = false;
         int requestedGeneration = provisioningGeneration;
-        handler.post(() -> { if (requestedGeneration == provisioningGeneration && foreground && !isFinishing()) connect(); });
+        handler.post(() -> { if (requestedGeneration == provisioningGeneration && foreground && !isFinishing()) connect(false); });
     }
 
     private void persistSettings(String address, int controlPort, String secret) {
@@ -197,7 +202,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 .putBoolean("statsVisible", statsEnabled.isChecked()).putString("statsCorner", Provisioning.STATS_CORNERS[statsCorner.getSelectedItemPosition()]).apply();
     }
 
-    private void connect() {
+    private void connect(boolean manual) {
         if (session != null) return;
         if (closingSessions != 0) { showError("正在停止上一会话，请稍后重试"); return; }
         String address = host.getText().toString().trim(), secret = token.getText().toString().trim();
@@ -212,7 +217,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         int width = resolution.getSelectedItemPosition() == 0 ? 2560 : 1920;
         int height = resolution.getSelectedItemPosition() == 0 ? 1440 : 1080;
         int[] rates = {30, 20, 40, 50};
-        StreamSession.Config config = new StreamSession.Config(address, controlPort, secret, width, height, rates[bitrate.getSelectedItemPosition()], audio.isChecked());
+        boolean omitDecoderLowLatency = manual && testOmitDecoderLowLatency.isChecked();
+        if (manual) testOmitDecoderLowLatency.setChecked(false);
+        StreamSession.Config config = new StreamSession.Config(address, controlPort, secret, width, height,
+                rates[bitrate.getSelectedItemPosition()], audio.isChecked(), omitDecoderLowLatency);
         InputMethodManager keyboard = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
         keyboard.hideSoftInputFromWindow(host.getWindowToken(), 0);
         final int generation = ++connectionGeneration;

@@ -15,12 +15,20 @@ public final class MediaCodec {
     public interface OnFrameRenderedListener { void rendered(MediaCodec codec, long pts, long renderNs); }
 
     public static MediaCodec current;
+    private final MediaCodecInfo info;
+    public MediaFormat configured;
+    public Surface configuredSurface;
+    private MediaCodec(MediaCodecInfo info) { this.info = info; }
     public volatile IntSupplier input = () -> 0;
     public final BlockingQueue<Long> queued = new LinkedBlockingQueue<>();
-    public static MediaCodec createByCodecName(String name) { return current = new MediaCodec(); }
-    public MediaCodecInfo getCodecInfo() { return new MediaCodecInfo(); }
+    public static MediaCodec createByCodecName(String name) {
+        for (MediaCodecInfo info : MediaCodecList.infos)
+            if (info.getName().equals(name)) return current = new MediaCodec(info);
+        throw new AssertionError("unknown fixture codec: " + name);
+    }
+    public MediaCodecInfo getCodecInfo() { return info; }
     public MediaFormat getOutputFormat() { return new MediaFormat(); }
-    public void configure(MediaFormat format, Surface surface, Object crypto, int flags) { }
+    public void configure(MediaFormat format, Surface surface, Object crypto, int flags) { configured = format; configuredSurface = surface; }
     public void setOnFrameRenderedListener(OnFrameRenderedListener callback, Handler handler) { }
     public void start() { }
     public void flush() { }

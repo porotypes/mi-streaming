@@ -23,10 +23,12 @@ final class StreamSession implements AutoCloseable {
     static final class Config {
         final String host, token;
         final int port, width, height, bitrate;
-        final boolean audio;
-        Config(String host, int port, String token, int width, int height, int bitrate, boolean audio) {
+        final boolean audio, omitDecoderLowLatency;
+        Config(String host, int port, String token, int width, int height, int bitrate,
+                boolean audio, boolean omitDecoderLowLatency) {
             this.host = host; this.port = port; this.token = token;
             this.width = width; this.height = height; this.bitrate = bitrate; this.audio = audio;
+            this.omitDecoderLowLatency = omitDecoderLowLatency;
         }
     }
     private final Config config;
@@ -66,7 +68,7 @@ final class StreamSession implements AutoCloseable {
             udpSocket.setSoTimeout(5);
             // Firmware codec initialization can take hundreds of ms. Finish it before asking
             // the PC to start capture, otherwise the first I-frame overflows the UDP socket.
-            VideoDecoder video = new VideoDecoder(surface, config.width, config.height, 60, this::fail);
+            VideoDecoder video = new VideoDecoder(surface, config.width, config.height, 60, config.omitDecoderLowLatency, this::fail);
             decoder = video;
             if (config.audio) audio = new AudioPlayer(this::fail);
             if (!running) return;
@@ -187,11 +189,12 @@ final class StreamSession implements AutoCloseable {
                 : String.format(Locale.US, "等送解码 %.1f ms · 解码至提交 %.1f ms（最近帧）",
                         decode.inputWaitMs, decode.codecOutputMs);
         return String.format(Locale.US,
-                "HEVC  %d × %d  ·  目标 60 fps\n组帧 %.1f / 入解 %.1f / 解出 %.1f / 提交 %.1f fps\n解码器 %s  ·  %.1f Mbps  ·  RTT %s\n近期：丢旧画面 %d · 等关键帧跳过 %d · 刷新解码 %d\n近期：输入队列满 %d · 等输入超时 %d\n%s\n%s\n视频分片丢包 %s（累计 / FEC 前）\nFEC 恢复 %d  ·  视频断续 %d\n音频断续 %d  ·  播放重置 %d  ·  缓冲 %.0f ms\n无效数据包 %d\n丢包仅统计已见帧；延迟非端到端",
+                "HEVC  %d × %d  ·  目标 60 fps\n组帧 %.1f / 入解 %.1f / 解出 %.1f / 提交 %.1f fps\n解码器 %s  ·  %s\n%.1f Mbps  ·  RTT %s\n近期：丢旧画面 %d · 等关键帧跳过 %d · 刷新解码 %d\n近期：输入队列满 %d · 等输入超时 %d\n%s\n%s\n视频分片丢包 %s（累计 / FEC 前）\nFEC 恢复 %d  ·  视频断续 %d\n音频断续 %d  ·  播放重置 %d  ·  缓冲 %.0f ms\n无效数据包 %d\n丢包仅统计已见帧；延迟非端到端",
                 video == null || video.outputWidth == 0 ? config.width : video.outputWidth,
                 video == null || video.outputHeight == 0 ? config.height : video.outputHeight,
                 assembledFps, window.inputs / seconds, window.outputs() / seconds, window.submitted / seconds,
-                video == null ? "初始化中" : video.codecName, mbps, rtt, window.coalesced, window.keySkips,
+                video == null ? "初始化中" : video.codecName, video == null ? "" : video.lowLatencyLabel(),
+                mbps, rtt, window.coalesced, window.keySkips,
                 window.flushes, window.queueFull, window.inputTimeouts, decodeTiming, surfaceTiming, loss,
                 assembly == null ? 0 : assembly.recovered, assembly == null ? 0 : assembly.lost,
                 audioJitter == null ? 0 : audioJitter.gaps,
