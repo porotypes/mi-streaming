@@ -1,0 +1,37 @@
+package android.media;
+
+import android.os.Handler;
+import android.view.Surface;
+import java.nio.ByteBuffer;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.function.IntSupplier;
+
+/** Input-only test double. No platform codec or rendering behavior is simulated. */
+public final class MediaCodec {
+    public static final int INFO_OUTPUT_FORMAT_CHANGED = -2, INFO_OUTPUT_BUFFERS_CHANGED = -3;
+    public static final int BUFFER_FLAG_CODEC_CONFIG = 2;
+    public static final class BufferInfo { public int flags; public long presentationTimeUs; }
+    public interface OnFrameRenderedListener { void rendered(MediaCodec codec, long pts, long renderNs); }
+
+    public static MediaCodec current;
+    public volatile IntSupplier input = () -> 0;
+    public final BlockingQueue<Long> queued = new LinkedBlockingQueue<>();
+    public static MediaCodec createByCodecName(String name) { return current = new MediaCodec(); }
+    public MediaCodecInfo getCodecInfo() { return new MediaCodecInfo(); }
+    public MediaFormat getOutputFormat() { return new MediaFormat(); }
+    public void configure(MediaFormat format, Surface surface, Object crypto, int flags) { }
+    public void setOnFrameRenderedListener(OnFrameRenderedListener callback, Handler handler) { }
+    public void start() { }
+    public void flush() { }
+    public void stop() { }
+    public void release() { }
+    public int dequeueInputBuffer(long timeout) { return input.getAsInt(); }
+    public int dequeueOutputBuffer(BufferInfo info, long timeout) { return -1; }
+    public ByteBuffer getInputBuffer(int index) { return ByteBuffer.allocate(16); }
+    public void queueInputBuffer(int index, int offset, int size, long pts, int flags) {
+        if (size > 0) queued.add(pts);
+    }
+    public void releaseOutputBuffer(int index, boolean render) { }
+    public void releaseOutputBuffer(int index, long renderNs) { }
+}

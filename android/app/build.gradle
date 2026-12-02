@@ -62,3 +62,22 @@ tasks.register('compileDecoderCountersTest', JavaCompile) {
     sourceCompatibility = '17'
     targetCompatibility = '17'
 }
+
+// Standalone MediaCodec test double, outside all APK source sets.
+tasks.register('decoderRecoveryTest', JavaExec) {
+    dependsOn 'compileDecoderRecoveryTest'
+    classpath = files(layout.buildDirectory.dir('decoder-recovery-test'))
+    mainClass = 'dev.mistream.tv.DecoderRecoveryCheck'
+}
+tasks.register('compileDecoderRecoveryTest', JavaCompile) {
+    source = files('src/main/java/dev/mistream/tv/VideoDecoder.java',
+            'src/main/java/dev/mistream/tv/DecoderCounters.java',
+            'src/main/java/dev/mistream/tv/VideoAssembler.java',
+            'src/main/java/dev/mistream/tv/Wire.java',
+            fileTree('../decoder-test/src') { include '**/*.java' })
+    classpath = files()
+    destinationDirectory = layout.buildDirectory.dir('decoder-recovery-test')
+    options.encoding = 'UTF-8'
+    sourceCompatibility = '17'
+    targetCompatibility = '17'
+}

@@ -295,3 +295,11 @@ py scripts/measure-encoder-age.py --series nvenc-vbv --seconds 15 --output artif
 
 [在原电视 APK 上回放固定 1440p60 HEVC](../scripts/stream-simulation/tv-control.md)。
 可用固定 x265 样片做正对照，另用保存的故障码流对照，不需要修改 APK 或启动生产主机。
+
+### 解码输入等待跨越组帧断点
+
+`:app:decoderRecoveryTest` 在 JVM 上运行真实 Android 解码工作线程，使用独立的
+MediaCodec 假实现精确控制输入缓冲返回顺序。旧输入等待期间发出组帧断点并送入
+新关键帧，随后让旧等待返回负值；验证新关键帧及其后续帧仍进解码器、旧等待
+不算超时。另验证同一代的真实等待超时仍会清队列、跳过依赖帧并在关键帧恢复。
+这个测试不包含厂商固件、Surface 或真机延迟。

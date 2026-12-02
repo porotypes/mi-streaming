@@ -135,6 +135,14 @@ final class VideoDecoder implements AutoCloseable {
         synchronized (renderLock) { renderRecords.clear(); }
     }
 
+    private synchronized void onInputTimeout(int expectedGeneration) {
+        // A gap can publish a replacement keyframe while dequeueInputBuffer is waiting.
+        // Only the still-current work may reset the queue, under the same lock as gap/offer.
+        if (!running || expectedGeneration != generation) return;
+        counters.inputTimeout();
+        gap();
+    }
+
     synchronized void offer(VideoAssembler.Frame frame) {
         if (!running) return;
         if (awaitingKey && !frame.key) {
@@ -188,8 +196,7 @@ final class VideoDecoder implements AutoCloseable {
                     drain(info, submitted, 0, codecGeneration);
                 if (!running) break;
                 if (input < 0) {
-                    counters.inputTimeout();
-                    gap();
+                    onInputTimeout(work.generation);
                     continue;
                 }
                 ByteBuffer buffer = codec.getInputBuffer(input);
