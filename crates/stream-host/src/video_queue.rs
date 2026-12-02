@@ -112,39 +112,48 @@ mod tests {
     /// Fake clock, real queue lifetime/overflow rules, frame packetizer and Pacer.
     /// An 80 Mbps configured ceiling is independent of the modeled UDP drain.
     /// All emitted packets are "delivered"; no codec, radio or TV is simulated.
-    fn replay_startup(
+    struct Arrival {
+        at: Duration,
+        bytes: usize,
+        key: bool,
+    }
+    struct Replay {
+        sent: Vec<(u32, Duration)>,
+        dropped: u64,
+        first_idr_send: Duration,
+        peak_send: Duration,
+        peak_queue_wait: Duration,
+    }
+    fn replay_sender(
+        trace: &[Arrival],
         drain_mbps: u32,
         isolated_stall_ms: u64,
-        startup_bytes: usize,
         mode: stream_protocol::BurstFec,
-    ) -> (Vec<u32>, u64, Duration, Duration) {
+    ) -> Replay {
         let start = Instant::now();
         let q = VideoQueue::default();
         let mut p = crate::Pacer::new(80);
         p.deadline = start;
-        let total_frames = 40;
-        let at = |id: u32| start + Duration::from_nanos(u64::from(id) * 1_000_000_000 / 60);
+        let at = |id: usize| start + trace[id].at;
         let mut produced = 0;
         let mut now = start;
         let mut push_due = |now: Instant| {
-            while produced < total_frames && at(produced) <= now {
-                let mut f = frame(produced, produced % 30 == 0);
-                f.data.resize(
-                    match produced {
-                        0 => startup_bytes,
-                        30 => 60_000,
-                        _ => 50_000,
-                    },
-                    42,
-                );
+            while produced < trace.len() && at(produced) <= now {
+                let sample = &trace[produced];
+                let mut f = frame(produced as u32, sample.key);
+                f.data.resize(sample.bytes, 42);
                 q.push_at(f, at(produced));
                 produced += 1;
             }
-            (produced < total_frames).then(|| at(produced))
+            (produced < trace.len()).then(|| at(produced))
         };
-        let mut sent = Vec::new();
-        let mut startup_send = Duration::ZERO;
-        let mut resume_send = Duration::ZERO;
+        let mut result = Replay {
+            sent: Vec::new(),
+            dropped: 0,
+            first_idr_send: Duration::ZERO,
+            peak_send: Duration::ZERO,
+            peak_queue_wait: Duration::ZERO,
+        };
         loop {
             let next = push_due(now);
             let pending = {
@@ -176,15 +185,78 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-            if f.frame_id == 0 {
-                startup_send = now - begun;
+            let send = now - begun;
+            if f.frame_id == 0 && f.keyframe {
+                result.first_idr_send = send;
             }
-            if f.frame_id == 30 {
-                resume_send = now - start;
-            }
-            sent.push(f.frame_id);
+            result.peak_send = result.peak_send.max(send);
+            result.peak_queue_wait = result.peak_queue_wait.max(begun - at(f.frame_id as usize));
+            result.sent.push((f.frame_id, now - start));
         }
-        (sent, q.dropped(), startup_send, resume_send)
+        result.dropped = q.dropped();
+        result
+    }
+
+    // Executed by measure-encoder-age.py after it writes timestamps and exact
+    // access-unit sizes from the captured NUT stream. Dummy payload contents
+    // are sufficient because packet bytes, parity count and pacing use lengths.
+    #[test]
+    #[ignore = "requires MI_STREAM_SENDER_TRACE pointing to a captured AU trace"]
+    fn replay_recorded_sender_trace() {
+        let file = std::env::var_os("MI_STREAM_SENDER_TRACE").expect("MI_STREAM_SENDER_TRACE");
+        let input = std::fs::read_to_string(file).expect("read access-unit trace");
+        let mut trace = Vec::<Arrival>::new();
+        for line in input.lines() {
+            let [time, bytes, key]: [&str; 3] = line
+                .split(',')
+                .collect::<Vec<_>>()
+                .try_into()
+                .expect("trace row: time_us,bytes,key");
+            let at = Duration::from_micros(time.parse().expect("time_us integer"));
+            let bytes: usize = bytes.parse().expect("byte count integer");
+            assert!((1..=stream_protocol::MAX_FRAME_SIZE).contains(&bytes));
+            assert!(at <= Duration::from_secs(600), "trace time out of range");
+            assert!(trace.last().is_none_or(|previous| previous.at <= at));
+            let key = match key {
+                "1" => true,
+                "0" => false,
+                _ => panic!("invalid key flag"),
+            };
+            trace.push(Arrival { at, bytes, key });
+            assert!(trace.len() <= 10_000, "trace too long");
+        }
+        assert!(trace.first().is_some_and(|f| f.key && f.at.is_zero()));
+        let mut rows = Vec::new();
+        for (drain, stall) in [(80, 0), (65, 0), (60, 0), (80, 20)] {
+            for fec in [
+                stream_protocol::BurstFec::Off,
+                stream_protocol::BurstFec::Keyframes,
+                stream_protocol::BurstFec::Video,
+            ] {
+                let r = replay_sender(&trace, drain, stall, fec);
+                let max_gap = r
+                    .sent
+                    .windows(2)
+                    .map(|ab| ab[1].1 - ab[0].1)
+                    .max()
+                    .unwrap_or_default();
+                let tail = trace
+                    .last()
+                    .unwrap()
+                    .at
+                    .saturating_sub(r.sent.last().map_or(Duration::ZERO, |(_, done)| *done));
+                rows.push(serde_json::json!({
+                    "drain_mbps": drain, "isolated_startup_stall_ms": stall, "fec": format!("{fec:?}"),
+                    "sent": r.sent.len(), "host_drops": r.dropped,
+                    "first_idr_send_us": r.first_idr_send.as_micros() as u64,
+                    "peak_au_send_us": r.peak_send.as_micros() as u64,
+                    "peak_queue_wait_us": r.peak_queue_wait.as_micros() as u64,
+                    "max_completion_gap_us": max_gap.max(tail).as_micros() as u64,
+                }));
+                assert_eq!(r.sent.len() as u64 + r.dropped, trace.len() as u64);
+            }
+        }
+        println!("SENDER_REPLAY_JSON={}", serde_json::json!(rows));
     }
 
     #[test]
@@ -199,8 +271,22 @@ mod tests {
         ];
         for (drain, stall, startup_bytes, intact) in cases {
             for mode in [Off, Keyframes, Video] {
-                let (sent, drops, startup, resume) =
-                    replay_startup(drain, stall, startup_bytes, mode);
+                let trace = (0..40)
+                    .map(|id| Arrival {
+                        at: Duration::from_nanos(id * 1_000_000_000 / 60),
+                        bytes: match id {
+                            0 => startup_bytes,
+                            30 => 60_000,
+                            _ => 50_000,
+                        },
+                        key: id % 30 == 0,
+                    })
+                    .collect::<Vec<_>>();
+                let r = replay_sender(&trace, drain, stall, mode);
+                let sent = r.sent.iter().map(|&(id, _)| id).collect::<Vec<_>>();
+                let drops = r.dropped;
+                let startup = r.first_idr_send;
+                let resume = r.sent.iter().find(|&&(id, _)| id == 30).unwrap().1;
                 let ids: Vec<u32> = if intact {
                     (0..40).collect()
                 } else {

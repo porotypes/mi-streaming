@@ -95,13 +95,14 @@ def nvenc_args(group, frames, monitor, adapter, nvenc_gpu, ffmpeg):
             "-filter_complex", source, "-an", "-c:v", "hevc_nvenc"]
     # FFmpeg encodes D3D11 input on the device owning the texture. -gpu is a
     # selector for the CPU input path, not a cross-adapter copy request.
-    if group == "nvenc-cpu":
+    if group != "nvenc-d3d11":
         args += ["-gpu", str(nvenc_gpu)]
+    vbv_frames = 1 if group == "nvenc-cpu-vbv1" else 2
     return args + ["-preset", "p4", "-tune", "ull", "-rc-lookahead", "0",
             "-zerolatency", "1", "-delay", "0", "-multipass", "disabled",
             "-forced-idr", "1", "-strict_gop", "1", "-flags:v", "-global_header",
             "-profile:v", "main", "-rc", "cbr", "-b:v", "30000000",
-            "-maxrate", "30000000", "-bufsize", "1000000", "-g", "30", "-bf", "0",
+            "-maxrate", "30000000", "-bufsize", str(30_000_000 // 60 * vbv_frames), "-g", "30", "-bf", "0",
             "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709",
             "-color_trc", "bt709", "-aud", "1", "-flush_packets", "1",
             "-write_index", "0", "-frames:v", str(frames), "-f", "nut", "pipe:1"]
@@ -219,6 +220,43 @@ def fresh_cadence(rows, start_us, end_us):
             "longest_without_verified_fresh_id_ms": max(gaps_ms)}
 
 
+def au_sizes(rows, start_us):
+    def stats(sizes):
+        values = sorted(sizes)
+        if not values:
+            return None
+        return {"count": len(values), "p95_bytes": values[(95 * len(values) + 99) // 100 - 1],
+                "p99_bytes": values[(99 * len(values) + 99) // 100 - 1], "max_bytes": values[-1]}
+
+    return {"startup_idr_bytes": rows[0]["packet_bytes"] if rows[0]["keyframe"] else None,
+            "steady_idr": stats(r["packet_bytes"] for r in rows
+                                if r["keyframe"] and r["receive_qpc_us"] >= start_us),
+            "steady_non_idr": stats(r["packet_bytes"] for r in rows
+                                    if not r["keyframe"] and r["receive_qpc_us"] >= start_us)}
+
+
+def write_sender_trace(rows, output):
+    epoch = rows[0]["receive_qpc_us"]
+    with output.open("w", encoding="utf-8", newline="\n") as stream:
+        for row in rows:
+            print(row["receive_qpc_us"] - epoch, row["packet_bytes"], int(row["keyframe"]),
+                  sep=",", file=stream)
+
+
+def sender_replay(trace):
+    env = dict(os.environ, MI_STREAM_SENDER_TRACE=str(trace))
+    result = subprocess.run(["cargo", "test", "--locked", "-p", "mi-stream-host",
+                             "video_queue::tests::replay_recorded_sender_trace",
+                             "--", "--ignored", "--exact", "--nocapture"],
+                            cwd=ROOT, env=env, check=True, capture_output=True, text=True,
+                            timeout=180, creationflags=platform_flags())
+    prefix = "SENDER_REPLAY_JSON="
+    records = [line[len(prefix):] for line in result.stdout.splitlines() if line.startswith(prefix)]
+    if len(records) != 1:
+        raise RuntimeError("sender replay did not produce one result")
+    return json.loads(records[0])
+
+
 def analyze(group, output, helper, known, decoder):
     import cv2
 
@@ -281,9 +319,11 @@ def analyze(group, output, helper, known, decoder):
               "observed_access_units_per_second": arrival_fps,
               "rejected_frames": len(rows) - len(valid), "source_timestamp_regressions": regressions,
               "consecutive_repeated_source_frames": sum(b == a for a, b in zip(source_order, source_order[1:])),
+              "access_unit_sizes": au_sizes(rows, steady_start_us),
               "steady_fresh_cadence": fresh_cadence(rows, steady_start_us, rows[-1]["receive_qpc_us"]),
               "all_frames": distribution([r["age_ms"] for r in valid]),
               "steady_after_first_second": distribution([r["age_ms"] for r in steady]), "frames": rows}
+    write_sender_trace(rows, output / (group + "-sender.csv"))
     (output / (group + "-ages.json")).write_text(json.dumps(report, indent=2), encoding="utf-8")
     return {key: value for key, value in report.items() if key != "frames"}
 
@@ -372,11 +412,14 @@ def main():
                         help="NVIDIA GPU index for CPU input; must identify the same GPU as --adapter")
     parser.add_argument("--ffmpeg", type=pathlib.Path, default=ROOT / "tools/ffmpeg/bin/ffmpeg.exe")
     parser.add_argument("--ffprobe", type=pathlib.Path, help="Defaults to ffprobe beside the FFmpeg binary")
-    parser.add_argument("--series", choices=["amf", "nvenc"], default="amf")
+    parser.add_argument("--series", choices=["amf", "nvenc", "nvenc-vbv"], default="amf")
+    parser.add_argument("--replay-sender", action="store_true",
+                        help="Model zero-loss backpressure with production host queue and datagram sizing")
     parser.add_argument("--groups", nargs="+",
                         help="Override group order within selected series")
     defaults = {"amf": ["baseline", "low-delay", "low-delay-latency"],
-                "nvenc": ["nvenc-cpu", "nvenc-d3d11"]}
+                "nvenc": ["nvenc-cpu", "nvenc-d3d11"],
+                "nvenc-vbv": ["nvenc-cpu", "nvenc-cpu-vbv1"]}
     args = parser.parse_args()
     if args.groups is None:
         args.groups = defaults[args.series]
@@ -388,7 +431,7 @@ def main():
     if not args.ffmpeg.is_file():
         parser.error("FFmpeg binary not found: " + str(args.ffmpeg))
     ffprobe = args.ffprobe or args.ffmpeg.with_name("ffprobe" + args.ffmpeg.suffix)
-    if args.series == "nvenc" and not ffprobe.is_file():
+    if args.series.startswith("nvenc") and not ffprobe.is_file():
         parser.error("FFprobe binary not found: " + str(ffprobe))
     if os.name != "nt" or not 2 <= args.seconds <= 60:
         parser.error("requires Windows and 2..60 seconds per group")
@@ -448,7 +491,7 @@ def main():
             groups.append(result)
             if not result["steady_after_first_second"]:
                 failures[group] = "no verified steady-state timestamps; check the captured monitor"
-            if args.series == "nvenc":
+            if args.series.startswith("nvenc"):
                 swatches = swatch_report(args.ffmpeg, output / (group + ".nut"))
                 result["limited_bt709_swatches"] = swatches
                 vui = vui_report(args.ffmpeg, ffprobe, output / (group + ".nut"))
@@ -460,11 +503,19 @@ def main():
                     bad.append("Annex B HEVC profile, geometry or SPS VUI did not match")
                 if bad:
                     failures[group] = "; ".join(bad)
+            if args.replay_sender:
+                trace = output / (group + "-sender.csv")
+                try:
+                    result["sender_model"] = sender_replay(trace)
+                except subprocess.CalledProcessError as error:
+                    (output / (group + "-replay-errors.log")).write_text(
+                        (error.stdout or "") + "\n" + (error.stderr or ""), encoding="utf-8")
+                    raise RuntimeError(f"sender replay exit {error.returncode}; see replay log") from error
             print(json.dumps(result), flush=True)
         except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
             failures[group] = f"analysis: {error}"
     notes = []
-    if args.series == "nvenc":
+    if args.series.startswith("nvenc"):
         notes = ["Explicit BT.709 limited luma conversion is only guaranteed for the CPU reference. "
                  "Candidate stream tags are not proof of actual GPU matrix/range. The eight-patch check "
                  "detects common SDR mismatches on the first decoded frame; it is not a driver-wide guarantee.",
@@ -474,7 +525,7 @@ def main():
     report = {"scope": "source paint start -> complete NUT AU observed in FFmpeg stdout; no network, TV, panel or physical input",
               "configuration": f"2560x1440 60fps HEVC {quality} 30Mbps; desktop refresh unchanged",
               "capture_adapter": args.adapter, "monitor": args.monitor, "pattern_monitor": pattern_monitor,
-              "nvenc_gpu_cpu_input": args.nvenc_gpu if args.series == "nvenc" else None,
+              "nvenc_gpu_cpu_input": args.nvenc_gpu if args.series.startswith("nvenc") else None,
               "qpc_epoch_check": qpc,
               "measurement_notes": ["NUT frame ends identified offline by the production Rust parser, one input byte at a time",
                   "End offsets map to realtime chunk read-completion QPC; includes OS pipe/reader scheduling",
@@ -482,7 +533,8 @@ def main():
                   "Every accepted source timestamp passes CRC, exact source CSV membership and both complementary stripes",
                   "No B frames: verified decoded frame order matches complete NUT packet order",
                   "Fresh-ID rate and max gap use the same steady arrival window, including leading/trailing time. Rejected barcode reads are not assumed to be fresh.",
-                  "Sequential comparison, changing barcode time bits; not a controlled high-load game benchmark"] + notes,
+                  "Sequential comparison, changing barcode time bits; not a controlled high-load game benchmark",
+                  "Optional sender replay uses host AU byte counts and availability times with modeled drain. No real socket or radio."] + notes,
               "groups": groups, "failed_groups": failures}
     (output / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     print("Report: " + str(output / "report.json"), flush=True)

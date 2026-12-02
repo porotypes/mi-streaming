@@ -280,3 +280,13 @@ py scripts/measure-encoder-age.py --series nvenc --output artifacts/nvenc-ba --s
 | 400,000 字节，60 Mbps 排空，中途暂停 5 ms | 60.3–60.5 ms | 0 |
 
 三种校验档（普通 XOR、仅关键帧加校验、全视频加校验）均得到相同的恢复边界；出现丢弃时，直到约 507–509 ms 发完第 30 帧 IDR 才恢复，未发送被断开的 P 帧链。校验只能修补传输中的丢包，不能恢复主机主动放弃的帧。这里不是对具体设备的吞吐门槛，也不是 5 fps 的诊断。真机应同时记录主机编码／发送帧率、每轮最慢帧发送和拥塞丢帧，避免用更大的队列掩盖反压。优先用实际关键帧峰值、画质和掉帧结果比较单帧／双帧 VBV，不把 VBV 当作严格帧大小上限。
+
+### 一次采集，比较 NVENC 单帧和双帧 VBV
+
+```powershell
+py scripts/measure-encoder-age.py --series nvenc-vbv --seconds 15 --output artifacts/nvenc-vbv --replay-sender
+```
+
+同一 CPU 转色路径、P4、1440p60/HEVC/30 Mbps 和 30 帧 GOP，只改 `bufsize`。需要反向复测时加 `--groups nvenc-cpu-vbv1 nvenc-cpu` 并更换输出目录。报告记录首个 IDR 字节数、稳态 IDR／普通帧的 P95/P99 和峰值，以及验证到的源帧速率和画面变旧的最长间隔。固定源和配置时对比：不要拿单帧 VBV 的样片和双帧 VBV 的另一游戏场景直接比较。
+
+每组输出 `*-sender.csv`：每个完整 AU 的真实主机可用时间（相对第一个 AU，微秒）、字节数及关键帧标志，保留同一次读取交付的突发。在上面的命令中，`--replay-sender` 自动把这份轨迹交给真实主机队列、打包和发送节奏的无丢包模型，扫不同有效排空速率和一次发送暂停。模拟只用原始字节数，不把合成负载字节当作 HEVC 解码结果。对照 `host_drops`、`peak_au_send_us` 和 `max_completion_gap_us` 查看较小缓冲是否能躲过突发反压。真实 Wi‑Fi、电视和游戏画质仍需单独验证；色块／VUI 仅是色彩检查，不衡量运动细节。保持生产默认双帧，不把设置当成硬帧大小上限。

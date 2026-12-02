@@ -28,6 +28,28 @@ class EncoderAgeTests(unittest.TestCase):
         self.assertEqual(cpu[index + 1], "3")
         self.assertEqual(cpu[filter_index + 1:index] + cpu[index + 2:], gpu[filter_index + 1:])
 
+    def test_vbv_experiment_changes_only_buffer_size(self):
+        two = bench.encoder_args("nvenc-cpu", 120, 1, 2, 3, "ffmpeg")
+        one = bench.encoder_args("nvenc-cpu-vbv1", 120, 1, 2, 3, "ffmpeg")
+        pos = two.index("-bufsize") + 1
+        self.assertEqual((two[pos], one[pos]), ("1000000", "500000"))
+        self.assertEqual(two[:pos] + two[pos + 1:], one[:pos] + one[pos + 1:])
+
+    def test_trace_keeps_real_arrival_spacing_and_key_flags(self):
+        rows = [
+            {"receive_qpc_us": 10, "packet_bytes": 485144, "keyframe": True},
+            {"receive_qpc_us": 10, "packet_bytes": 555, "keyframe": False},
+            {"receive_qpc_us": 1110, "packet_bytes": 1234, "keyframe": True},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp, "trace.csv")
+            bench.write_sender_trace(rows, file)
+            self.assertEqual(file.read_bytes(), b"0,485144,1\n0,555,0\n1100,1234,1\n")
+        sizes = bench.au_sizes(rows, 1000)
+        self.assertEqual(sizes["startup_idr_bytes"], 485144)
+        self.assertEqual(sizes["steady_idr"]["max_bytes"], 1234)
+        self.assertIsNone(sizes["steady_non_idr"])
+
     def test_known_709_codes(self):
         self.assertEqual(bench.limited_709(bench.SWATCHES["black"]), [16, 128, 128])
         self.assertEqual(bench.limited_709(bench.SWATCHES["white"]), [235, 128, 128])
