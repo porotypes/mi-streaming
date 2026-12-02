@@ -225,9 +225,10 @@ py scripts/measure-encoder-age.py --series nvenc --output artifacts/nvenc-ba --s
 
 `--adapter` 是 DXGI 适配器索引，`--nvenc-gpu` 是 CPU 参考路径的 NVIDIA 编码索引，必须指向**同一张物理显卡**。多屏时 WinForms 的测试图编号不一定等于 DXGI 输出编号，必要时用 `--pattern-monitor` 指定。测试图应覆盖整个采集输出，并在 SDR 下跑。
 
-- 看 `report.json` 中的实际 AU 帧率、有效条码计数和稳态 P95/P99；仅比较画面和刷新率相同、条码验证覆盖率接近的组。再用同一真实游戏场景跑整条链路；本脚本不是 Wi‑Fi 或电视端到端测试。
-- `limited_bt709_swatches` 检查首张解码帧的八个纯色色块的 YUV 实际值（不是码流的颜色标签）。FFmpeg 9 的 `scale_d3d11` 没有显式颜色矩阵／范围控制；若 CPU 参考或候选不通过，不能根据延迟结果切换默认路径。即使通过，还需验证驱动、全屏负载和多显卡回退。若候选启动或色块检查失败，脚本保留 CPU 基线结果，并在 `failed_groups` 中记录原因、返回非零状态。
-- 可在无 GPU 的开发环境运行 `python scripts/test-measure-encoder-age.py`；测试核对参数和色块规则，用软件 FFmpeg 验证可区分 BT.709 限幅、BT.601 限幅和 BT.709 全幅，不验证真实 D3D11 延时。
+- 看 `report.json` 中的实际 AU 帧率、有效条码计数和稳态 P95/P99，以及 `steady_fresh_cadence` 下每秒验证到的新源帧数和最长无新帧时间。DDA 补帧时，60 个 AU 不等于每秒采到 60 张新图。低条码覆盖率可能低估新源帧率；只比较场景、刷新率和覆盖率相当的组。本脚本不是 Wi‑Fi 或电视端到端测试。
+- 分别检查实际色值和码流信令。`limited_bt709_swatches` 读取未经像素格式转换的首帧 YUV 值；`hevc_vui` 用 FFmpeg 把首个 AU 无损复制成 Annex B 后由 FFprobe 读取 HEVC SPS，检查限幅 BT.709、8 位 4:2:0、Main 和分辨率，不采信 NUT 容器的标签。FFprobe 默认使用同目录程序，也可用 `--ffprobe` 指定。
+- FFmpeg 9 的 `scale_d3d11` 没有显式颜色矩阵／范围控制，固定版的 [NVENC HEVC 封装](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/nvenc.c#L1316-L1340)对直接输入的打包 RGB/BGRA 又固定写 BT.470BG 矩阵及限幅，不能只用 `-colorspace bt709` 代替转换。若任一颜色检查失败，保留 CPU 基线并在 `failed_groups` 记录原因；即使通过，还需验证驱动、全屏负载和多显卡回退。
+- 可在无 GPU 的开发环境运行 `python scripts/test-measure-encoder-age.py`。软件测试包括“像素未变但 SPS 写错矩阵”及重复帧掩盖采集速率；不验证真实 D3D11 延时。
 
 ## 电视报告 5 fps 时，先区分掉在哪一段
 

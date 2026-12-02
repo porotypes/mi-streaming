@@ -186,6 +186,39 @@ def distribution(values):
             "max_ms": float(max(values)), "mean_ms": float(np.mean(values))}
 
 
+def fresh_cadence(rows, start_us, end_us):
+    """Conservative observed cadence: unverifiable AUs never count as fresh."""
+    if end_us <= start_us:
+        return None
+    previous = None
+    fresh = []
+    verified = total = duplicates = 0
+    for row in rows:
+        received = row["receive_qpc_us"]
+        if received > end_us:
+            break
+        in_window = received >= start_us
+        total += in_window
+        source = row.get("source_frame")
+        if source is None:
+            continue
+        if in_window:
+            verified += 1
+            if source != previous:
+                fresh.append(received)
+            else:
+                duplicates += 1
+        previous = source
+    interval_us = end_us - start_us
+    boundaries = [start_us, *fresh, end_us]
+    gaps_ms = [(b - a) / 1000 for a, b in zip(boundaries, boundaries[1:])]
+    return {"seconds": interval_us / 1e6, "access_units_per_second": total * 1e6 / interval_us,
+            "verified_access_units": verified, "access_units": total,
+            "distinct_source_ids": len(fresh), "duplicate_source_access_units": duplicates,
+            "verified_fresh_ids_per_second": len(fresh) * 1e6 / interval_us,
+            "longest_without_verified_fresh_id_ms": max(gaps_ms)}
+
+
 def analyze(group, output, helper, known, decoder):
     import cv2
 
@@ -240,13 +273,15 @@ def analyze(group, output, helper, known, decoder):
     if regressions:
         raise RuntimeError("decoded source timestamps regressed; frame-order mapping is unsafe")
     # Discard the first second after first packet, not the time spent launching FFmpeg.
-    steady = [row for row in valid if row["receive_qpc_us"] - rows[0]["receive_qpc_us"] >= 1_000_000]
+    steady_start_us = rows[0]["receive_qpc_us"] + 1_000_000
+    steady = [row for row in valid if row["receive_qpc_us"] >= steady_start_us]
     elapsed_us = rows[-1]["receive_qpc_us"] - rows[0]["receive_qpc_us"]
     arrival_fps = (len(rows) - 1) * 1_000_000 / elapsed_us if elapsed_us > 0 else None
     report = {"group": group, "complete_access_units": len(rows), "verified_frames": len(valid),
               "observed_access_units_per_second": arrival_fps,
               "rejected_frames": len(rows) - len(valid), "source_timestamp_regressions": regressions,
               "consecutive_repeated_source_frames": sum(b == a for a, b in zip(source_order, source_order[1:])),
+              "steady_fresh_cadence": fresh_cadence(rows, steady_start_us, rows[-1]["receive_qpc_us"]),
               "all_frames": distribution([r["age_ms"] for r in valid]),
               "steady_after_first_second": distribution([r["age_ms"] for r in steady]), "frames": rows}
     (output / (group + "-ages.json")).write_text(json.dumps(report, indent=2), encoding="utf-8")
@@ -289,12 +324,40 @@ def assess_swatches(raw, width, height, tolerance=5):
             "samples": rows}
 
 
-def swatch_report(ffmpeg, nut):
+def platform_flags():
+    return NO_WINDOW if os.name == "nt" else 0
+
+
+def swatch_report(ffmpeg, nut, width=2560, height=1440):
     result = subprocess.run([str(ffmpeg), "-hide_banner", "-loglevel", "error", "-nostdin",
-                             "-threads", "2", "-i", str(nut), "-frames:v", "1", "-pix_fmt", "yuv420p",
+                             "-threads", "2", "-i", str(nut), "-frames:v", "1", "-pix_fmt", "+",
                              "-f", "rawvideo", "pipe:1"],
-                            check=True, capture_output=True, timeout=30, creationflags=NO_WINDOW)
-    return assess_swatches(result.stdout, 2560, 1440)
+                            check=True, capture_output=True, timeout=30, creationflags=platform_flags())
+    return assess_swatches(result.stdout, width, height)
+
+
+def vui_report(ffmpeg, ffprobe, nut, width=2560, height=1440):
+    # Stream-copy the first random access point out of NUT. Probe Annex B so
+    # container tags cannot override a wrong or missing HEVC SPS VUI.
+    raw = subprocess.run([str(ffmpeg), "-hide_banner", "-loglevel", "error", "-nostdin",
+                          "-i", str(nut), "-map", "0:v:0", "-c:v", "copy",
+                          "-frames:v", "1", "-f", "hevc", "pipe:1"],
+                         check=True, capture_output=True, timeout=30, creationflags=platform_flags())
+    if not raw.stdout:
+        raise RuntimeError("no HEVC access unit available for VUI check")
+    expected = {"codec_name": "hevc", "profile": "Main", "width": width, "height": height,
+                "pix_fmt": "yuv420p", "color_space": "bt709", "color_range": "tv",
+                "color_primaries": "bt709", "color_transfer": "bt709"}
+    observed = subprocess.run([str(ffprobe), "-v", "error", "-f", "hevc",
+                               "-select_streams", "v:0", "-show_entries",
+                               "stream=" + ",".join(expected), "-of", "json", "pipe:0"],
+                              input=raw.stdout, check=True, capture_output=True, timeout=30,
+                              creationflags=platform_flags())
+    streams = json.loads(observed.stdout).get("streams", [])
+    actual = streams[0] if len(streams) == 1 else {}
+    mismatches = {key: {"expected": value, "observed": actual.get(key)}
+                  for key, value in expected.items() if actual.get(key) != value}
+    return {"passed": not mismatches, "observed": actual, "mismatches": mismatches}
 
 
 def main():
@@ -308,6 +371,7 @@ def main():
     parser.add_argument("--nvenc-gpu", type=int, default=0,
                         help="NVIDIA GPU index for CPU input; must identify the same GPU as --adapter")
     parser.add_argument("--ffmpeg", type=pathlib.Path, default=ROOT / "tools/ffmpeg/bin/ffmpeg.exe")
+    parser.add_argument("--ffprobe", type=pathlib.Path, help="Defaults to ffprobe beside the FFmpeg binary")
     parser.add_argument("--series", choices=["amf", "nvenc"], default="amf")
     parser.add_argument("--groups", nargs="+",
                         help="Override group order within selected series")
@@ -323,6 +387,9 @@ def main():
         parser.error("monitor and GPU indices must be nonnegative")
     if not args.ffmpeg.is_file():
         parser.error("FFmpeg binary not found: " + str(args.ffmpeg))
+    ffprobe = args.ffprobe or args.ffmpeg.with_name("ffprobe" + args.ffmpeg.suffix)
+    if args.series == "nvenc" and not ffprobe.is_file():
+        parser.error("FFprobe binary not found: " + str(ffprobe))
     if os.name != "nt" or not 2 <= args.seconds <= 60:
         parser.error("requires Windows and 2..60 seconds per group")
     if len(args.groups) != len(set(args.groups)):
@@ -384,8 +451,15 @@ def main():
             if args.series == "nvenc":
                 swatches = swatch_report(args.ffmpeg, output / (group + ".nut"))
                 result["limited_bt709_swatches"] = swatches
+                vui = vui_report(args.ffmpeg, ffprobe, output / (group + ".nut"))
+                result["hevc_vui"] = vui
+                bad = []
                 if not swatches["passed"]:
-                    failures[group] = "decoded values failed the limited BT.709 color check"
+                    bad.append("decoded values failed the limited BT.709 color check")
+                if not vui["passed"]:
+                    bad.append("Annex B HEVC profile, geometry or SPS VUI did not match")
+                if bad:
+                    failures[group] = "; ".join(bad)
             print(json.dumps(result), flush=True)
         except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
             failures[group] = f"analysis: {error}"
@@ -394,7 +468,8 @@ def main():
         notes = ["Explicit BT.709 limited luma conversion is only guaranteed for the CPU reference. "
                  "Candidate stream tags are not proof of actual GPU matrix/range. The eight-patch check "
                  "detects common SDR mismatches on the first decoded frame; it is not a driver-wide guarantee.",
-                 "Compare only if both paths used the same physical NVIDIA GPU and matching output/desktop mode."]
+                 "Compare only if both paths used the same physical NVIDIA GPU and matching output/desktop mode.",
+                 "HEVC VUI is checked after stream-copying the first AU out of NUT. This is separate from the raw decoded pixel check."]
     quality = "AMF balanced" if args.series == "amf" else "NVENC P4 ULL"
     report = {"scope": "source paint start -> complete NUT AU observed in FFmpeg stdout; no network, TV, panel or physical input",
               "configuration": f"2560x1440 60fps HEVC {quality} 30Mbps; desktop refresh unchanged",
@@ -406,6 +481,7 @@ def main():
                   "No online frame decode, disk writes, or NUT parsing in capture reader",
                   "Every accepted source timestamp passes CRC, exact source CSV membership and both complementary stripes",
                   "No B frames: verified decoded frame order matches complete NUT packet order",
+                  "Fresh-ID rate and max gap use the same steady arrival window, including leading/trailing time. Rejected barcode reads are not assumed to be fresh.",
                   "Sequential comparison, changing barcode time bits; not a controlled high-load game benchmark"] + notes,
               "groups": groups, "failed_groups": failures}
     (output / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
