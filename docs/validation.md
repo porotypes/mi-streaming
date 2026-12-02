@@ -358,3 +358,37 @@ cargo test -p mi-stream-host ready_keyframe_bypasses -- --nocapture
 
 `measure-encoder-age.py --replay-sender` 的录制轨迹报告也会分别输出两种开关状态的
 发完帧数、队内丢弃、发送中抢占、UDP 字节数和最长完成间隔。
+
+### 等码量优先保住文字区域：离线概念验证
+
+全屏降码率会同时牺牲关键信息和背景。先验证另一选择：维持 1440p60，把编码
+精度优先用在窗口文字或游戏 HUD 区域。固定同一个合成场景和 13.3% 画面区域，
+用 FFmpeg `addroi` 将 ROI 传给 libx265，开启 AQ（包括非零 strength），在不
+改变分辨率、帧率、GOP 或编码预设的情况下把候选码流校准到同一总字节预算。
+如果当前构建的 ROI 在同 CRF 下完全没有改变码流，脚本直接报错，而不是报告
+“优化无收益”。[FFmpeg 的 libx265 实现](https://ffmpeg.org/doxygen/7.0/libx265_8c_source.html)
+说明 AQ 是必要条件。
+
+```sh
+python3 scripts/stream-simulation/roi-quality.py --font /usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf \
+  --output artifacts/roi-quality --ocr
+```
+
+需 FFmpeg（drawtext、addroi、libx265）和 ffprobe，`--ocr` 可选，需 Tesseract
+及英语识别数据。默认 90 帧会临时保留约 475 MiB 无损源。报告包含内外区域的亮度
+SSIM、整段 HEVC 总字节、逐帧 P95／峰值和首个关键帧字节，另可用统一字符错误率
+评估五帧文字裁剪；请一并看无损参考样本的 OCR 错误率。画面是合成样片，不代表
+游戏画质、实际无线吞吐、文字主观评分或编码延迟。
+
+FFmpeg 7.1.5 / x265 4.1 / Tesseract 5.5，同一合成样片、两个预算：
+
+| 对照预算（平均编码码率） | 候选总字节差 | 文字识别字符错误率 | 文字区／区外亮度 SSIM | 最大关键帧 |
+| --- | --- | --- | --- | --- |
+| CRF 38（约 5.04 Mbps） | −0.40% | 18.8% → 1.1% | 0.941 → 0.983／0.968 → 0.967 | 64.8 → 105.2 kB（+62%） |
+| CRF 42（约 1.33 Mbps） | +0.31% | 40.1% → 5.9% | 0.911 → 0.959／0.961 → 0.956 | 40.7 → 52.8 kB（+30%） |
+
+无损源相同五帧 OCR 错误率 1.4%；低于这个数不表示编码提高了真实画质。
+平均流量相近并不能消除 Wi-Fi 突发。因此暂不进入生产路径：下一步需要能约束关键帧突发
+的方案，再用实际窗口/HUD、画质和发送队列对照。当前固定版本的
+[FFmpeg NVENC 包装层](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/nvenc.c)
+没有消费通用 ROI side data，不能把这个 x265 实验当作可直接切给 NVENC 的参数。
