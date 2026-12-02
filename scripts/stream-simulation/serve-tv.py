@@ -166,7 +166,8 @@ def main():
                         help="specific IPv4 interface on a trusted LAN (default loopback)")
     parser.add_argument("--port", type=int, default=47990)
     parser.add_argument("--seconds", type=int, default=20)
-    parser.add_argument("--pace-mbps", type=float, default=120)
+    parser.add_argument("--pace-mbps", type=float, default=80,
+                        help="UDP pacing target; defaults to the production host's 80 Mbps")
     parser.add_argument("--sample", type=Path, help="optional 1440p60 Annex B HEVC with AUDs and no B frames")
     args = parser.parse_args()
     if (args.bind.is_unspecified or args.bind.is_multicast or not 1 <= args.port <= 65535

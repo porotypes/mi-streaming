@@ -119,7 +119,8 @@ def run(directory, host, port, seconds):
                    check=True)
     results = subprocess.check_output(["java", "-cp", path, "dev.mistream.tv.BurstReplay",
                                        replay, hevc, session], text=True).splitlines()
-    assert results.pop() == "stats,0,0"
+    assembly_stats = results.pop()
+    assert assembly_stats == "stats,0,0", (assembly_stats, len(results))
     assert [int(r.split(",")[0]) for r in results] == list(range(seconds * 60))
     output = subprocess.check_output(["ffprobe", "-v", "error", "-count_frames", "-select_streams",
                                       "v:0", "-show_entries", "stream=nb_read_frames",
