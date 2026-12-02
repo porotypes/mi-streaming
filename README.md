@@ -188,6 +188,11 @@ Remove-Item Env:MI_STREAM_NVENC_PRESET
 退出后用 `Remove-Item Env:MI_STREAM_NVENC_VBV_FRAMES` 还原默认 2。它只调整 NVENC 码率控制缓冲，
 并非每帧硬上限；应比较关键帧大小、丢包和画质。也可单独对比 1080p60 / 20 Mbps。
 
+另一个实验是让已经到手的关键帧先走：`--fresh-keyframe`（桌面进程可用环境变量
+`MI_STREAM_FRESH_KEYFRAME=true`）允许已发送过慢的旧帧让位给队首新关键帧。
+关闭实验时移除变量或参数。该选项默认关闭，不改变协议或编码参数。
+参见[发送侧对照实验](docs/validation.md#拥塞时优先发送新关键帧)。
+
 - 主机日志的 **encoder fps** 是 FFmpeg 完整访问单元速率，**send fps** 是主机发送完成速率。
   **send frame max** 是本机发完一帧所用的窗口最大时间（含限速、非网络单程时延）。
 - 电视显示 **组帧 / 提交 fps**。主机编码快但发送慢，先查主机发送与拥塞丢帧；

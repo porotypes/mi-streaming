@@ -355,6 +355,8 @@ fn run_session(
     let frames = Arc::new(AtomicU64::new(0));
     let encoded = Arc::new(AtomicU64::new(0));
     let max_send_us = Arc::new(AtomicU64::new(0));
+    let preemptions = Arc::new(AtomicU64::new(0));
+    let preemptions_out = preemptions.clone();
     let encoded_out = encoded.clone();
     let send_peak = max_send_us.clone();
     let bytes = Arc::new(AtomicU64::new(0));
@@ -409,14 +411,16 @@ fn run_session(
     } else {
         BurstFec::Off
     };
+    let fresh_keyframe = cli.fresh_keyframe;
     let sender = thread::spawn(move || -> Result<()> {
         let mut pacer = Pacer::new(pace);
-        while let Some(f) = send_queue.pop() {
+        let mut next_keyframe = None;
+        while let Some(f) = next_keyframe.take().or_else(|| send_queue.pop()) {
             if stop_send.load(Ordering::Relaxed) {
                 break;
             }
             let send_started = Instant::now();
-            write_packets_with_burst_fec(&f, true, burst_fec, |packet| {
+            let outcome = write_packets_with_burst_fec(&f, true, burst_fec, |packet| {
                 if stop_send.load(Ordering::Relaxed) {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::Interrupted,
@@ -424,8 +428,20 @@ fn run_session(
                     ));
                 }
                 pacer.wait(packet.len());
+                if fresh_keyframe {
+                    next_keyframe =
+                        send_queue.claim_preempting_keyframe(send_started, Instant::now(), packet);
+                    if next_keyframe.is_some() {
+                        return Err(std::io::ErrorKind::Interrupted.into());
+                    }
+                }
                 socket.send(packet).map(|_| ())
-            })?;
+            });
+            if next_keyframe.is_some() {
+                preemptions_out.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            outcome?;
             send_peak.fetch_max(send_started.elapsed().as_micros() as u64, Ordering::Relaxed);
             frames_out.fetch_add(1, Ordering::Relaxed);
             bytes_out.fetch_add(f.data.len() as u64, Ordering::Relaxed);
@@ -480,12 +496,13 @@ fn run_session(
                 let peak_ms = max_send_us.swap(0, Ordering::Relaxed) as f64 / 1000.0;
                 let sec = last_log.elapsed().as_secs_f64();
                 println!(
-                    "send {:.1} fps | {:.1} Mbps encoded | {} congestion drops | encoder {:.1} fps | send frame max {:.1} ms",
+                    "send {:.1} fps | {:.1} Mbps encoded | {} congestion drops | encoder {:.1} fps | send frame max {:.1} ms | {} superseded in flight",
                     (f - previous.0) as f64 / sec,
                     (b - previous.1) as f64 * 8.0 / sec / 1e6,
                     queue.dropped(),
                     (e - previous.2) as f64 / sec,
-                    peak_ms
+                    peak_ms,
+                    preemptions.load(Ordering::Relaxed)
                 );
                 previous = (f, b, e);
                 last_log = Instant::now();
