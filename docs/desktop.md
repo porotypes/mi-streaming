@@ -14,6 +14,8 @@
 
 构建发布文件：先运行 `scripts/build.ps1`，再运行 `scripts/package.ps1 -Force`。后者默认生成 `artifacts/MiStreaming.exe`；`-DirectoryOnly` 仅生成旧式目录包，`-Zip` 可额外生成目录 ZIP。`scripts/setup-webview2.ps1` 固定并验证微软 x64 Runtime，首次构建时下载，最终 EXE 的首次启动不需要下载组件。
 
+单 EXE 打包成功或脚本报错时，会尝试清理本次创建的临时目录，不清理最终 EXE 或清单。需要排查打包问题时可加 `-KeepSingleFileScratch`（直接运行 `package-single.ps1` 则用 `-KeepScratch`）。这不会清理历史打包目录或客户端运行缓存。
+
 关闭桌面窗口会停止它启动的主机和编码子进程，电视随连接断开停止接收。最小化窗口继续串流。单独启动的 `mi-stream-host.exe serve` 是独立的无界面服务，使用 Ctrl+C 退出。若提示端口被占用，先退出已有主机再打开桌面端，避免同一端口同时运行两个实例。
 
 每次桌面启动的服务日志单独保存在状态目录的 `desktop-host-*.log`；重复启动不会覆盖另一个实例的日志。日志可能包含本机配对口令，诊断报告或分发包不应直接附带这些日志。
@@ -48,3 +50,5 @@ AMD 使用 `--encoder amf`。多显卡/显示器可传入 `--adapter N --monitor
 ```
 
 检查使用单独的随机空闲端口，覆盖主机授权接口、真实 1440p60 合成编码/数据包、授权停止、桌面进程异常终止后的主机和编码进程清理，以及未获得桌面启动许可时的超时退出。结果写入工作区 `artifacts/desktop-smoke.json`，不包含配对口令。该检查不替代界面按钮、布局和电视真机验证；便携包应移出源码工作区后单独检查，避免资源目录回退掩盖缺失文件。
+
+可在 Linux 的 PowerShell 7 环境执行 `python3 scripts/check-single-file-scratch.py`，验证重复打包、失败与跳过清理的行为。测试用占位编译器，不生成可运行的 Windows EXE。

@@ -5,7 +5,8 @@ param(
     [string]$ApkPath,
     [switch]$Zip,
     [switch]$Force,
-    [switch]$DirectoryOnly
+    [switch]$DirectoryOnly,
+    [switch]$KeepSingleFileScratch
 )
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Split-Path $PSScriptRoot -Parent))
@@ -125,5 +126,5 @@ if ($Zip) {
     Write-Host "ZIP ready: $zipPath"
 }
 if (-not $DirectoryOnly) {
-    & (Join-Path $PSScriptRoot 'package-single.ps1') -PackageRoot $destination
+    & (Join-Path $PSScriptRoot 'package-single.ps1') -PackageRoot $destination -KeepScratch:$KeepSingleFileScratch
 }
