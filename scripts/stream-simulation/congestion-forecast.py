@@ -47,8 +47,20 @@ def stats_age(samples, p):
     return round(sorted(samples)[math.ceil(len(samples) * p) - 1], 2) if samples else 0
 
 
-def run(case, policy, actuation_ms, extra_idr_bytes):
-    assert case in CASES and policy in ("fixed", "loss", "forecast")
+def run(case, policy, actuation_ms, extra_idr_bytes, *,
+        key_at_switch=True, phase_ms=0, fixed_commands=None, recovery_feedback_ms=None,
+        suppress_recovery_feedback=False):
+    assert case in (*CASES, "isolated_gap") and policy in ("fixed", "loss", "forecast")
+    assert 0 <= phase_ms < IDR_INTERVAL
+    assert not extra_idr_bytes or key_at_switch, "switch burst needs a switch IDR"
+    assert recovery_feedback_ms is None or (not key_at_switch and recovery_feedback_ms > 0)
+    fixed = deque(fixed_commands or ())
+    chain_feedback = deque()
+    receiver_epoch, reported_epoch = 0, 0
+    reported_gap = recovery_key = False
+    requested_epoch = None
+    last_key_at = None
+    switch_keys, repair_keys = 0, 0
     source, level, next_key = 0, 0, 0
     forced_burst = False
     queue, received, network_feedback, display_queue = deque(), deque(), deque(), deque()
@@ -68,14 +80,30 @@ def run(case, policy, actuation_ms, extra_idr_bytes):
         ongoing = now < DURATION
         if ongoing:
             rate_ms += RATE[level]
+        if fixed and fixed[0][0] == now:
+            assert pending is None, "fixed schedule cannot queue overlapping commands"
+            command = fixed.popleft()
+            commands.append(command)
+            pending = (now + actuation_ms, RATE.index(command[1]))
         if ongoing and pending and now >= pending[0]:
             _, level = pending
             pending = None
-            next_key = now
+            if key_at_switch:
+                next_key = now
+                forced_burst = True
             weak = quiet = 0
-            forced_burst = True
             lowest = min(lowest, RATE[level])
             applied.append((now, RATE[level]))
+
+        while chain_feedback and chain_feedback[0][0] <= now:
+            _, reported_epoch, reported_gap = chain_feedback.popleft()
+        if (ongoing and reported_gap and requested_epoch != reported_epoch
+                and next_key > now + 50 and (last_key_at is None or last_key_at <= now - 150)):
+            # One request per reported broken chain. An imminent periodic keyframe
+            # or recent keyframe attempt is preferable to adding a second burst.
+            # Delayed recovery reports can still be stale until a repair arrives.
+            recovery_key = True
+            requested_epoch = reported_epoch
 
         # A scene-independent deterministic trace: a regular keyframe is
         # 3 times the underlying mean AU; a fixed sequence of smaller and
@@ -85,14 +113,22 @@ def run(case, policy, actuation_ms, extra_idr_bytes):
             source += 1
             if case == "encoder_only" and 2050 <= now < 4150 and i % 2:
                 continue
-            key = now >= next_key
+            scheduled = now >= next_key
+            key = scheduled or recovery_key
+            if scheduled:
+                interval = phase_ms if i == 0 and phase_ms else IDR_INTERVAL
+                next_key = now + interval
             if key:
-                next_key = now + IDR_INTERVAL
+                last_key_at = now
+            if recovery_key:
+                repair_keys += not scheduled
+                recovery_key = False
             mean = RATE[level] * 1_000_000 / (8 * 60)
             scale = 3 if key else (27 / 29) * ([.8, .95, 1.1, 1.15][i % 4])
             body = round(mean * scale)
             if key and forced_burst:
                 body += extra_idr_bytes
+                switch_keys += 1
                 forced_burst = False
             overhead = 40 * math.ceil(body / 1160) + 1200
             queue.append(Frame(i, now, key, body + overhead))
@@ -120,8 +156,13 @@ def run(case, policy, actuation_ms, extra_idr_bytes):
             allowance -= sent
             if frame.left <= 0:
                 queue.popleft()
-                received.append((now + PROP, frame, True))
-                network_feedback.append((now + PROP + FEEDBACK, True))
+                # A post-FEC isolated erasure on an otherwise healthy link:
+                # all modeled bytes are sent, but the receiver loses this AU.
+                valid = not (case == "isolated_gap" and frame.number == 127)
+                if not valid and not first_drop:
+                    first_drop = now + PROP
+                received.append((now + PROP, frame, valid))
+                network_feedback.append((now + PROP + FEEDBACK, valid))
 
         while network_feedback and network_feedback[0][0] <= now:
             _, valid = network_feedback.popleft()
@@ -132,8 +173,14 @@ def run(case, policy, actuation_ms, extra_idr_bytes):
         while received and received[0][0] <= now:
             _, frame, valid = received.popleft()
             if not valid:
+                if not waiting_key and recovery_feedback_ms is not None:
+                    receiver_epoch += 1
+                    if not suppress_recovery_feedback:
+                        chain_feedback.append((now + recovery_feedback_ms, receiver_epoch, True))
                 waiting_key = True
             elif frame.key or not waiting_key:
+                if waiting_key and receiver_epoch and recovery_feedback_ms is not None:
+                    chain_feedback.append((now + recovery_feedback_ms, receiver_epoch, False))
                 waiting_key = False
                 decodable_frames += 1
                 # Model decoder slowness after assembly, independent of feedback.
@@ -160,7 +207,7 @@ def run(case, policy, actuation_ms, extra_idr_bytes):
         weak = weak + 1 if risky else 0
         clean = not reactive and peak_age < 35 and window_completed >= window_in - 1
         quiet = quiet + 1 if clean else 0
-        if not pending and policy != "fixed":
+        if not pending and fixed_commands is None and policy != "fixed":
             urgent = reactive or (policy == "forecast" and weak >= 2)
             target = level + 1 if urgent and level < len(RATE) - 1 else level
             if not urgent and quiet >= 9 and level > 0:
@@ -171,6 +218,7 @@ def run(case, policy, actuation_ms, extra_idr_bytes):
                 quiet = weak = 0
         window_in = window_completed = window_loss = pressure_ms = peak_age = 0
 
+    assert not fixed, "unapplied fixed command"
     gaps = [b[0] - a[0] for a, b in zip(rendered, rendered[1:])]
     if rendered:
         gaps += [max(0, DURATION - rendered[-1][0])]
@@ -178,6 +226,7 @@ def run(case, policy, actuation_ms, extra_idr_bytes):
         "case": case, "policy": policy, "actuation_ms": actuation_ms, "extra_idr_bytes": extra_idr_bytes,
         "first_drop_ms": first_drop or None, "commands": commands,
         "applied": applied, "minimum_target_mbps": lowest,
+        "switch_keyframes": switch_keys, "repair_keyframes": repair_keys,
         "mean_target_mbps": round(rate_ms / DURATION, 2),
         "wire_bytes": round(bytes_on_wire), "decodable_frames": decodable_frames,
         "rendered_frames": len(rendered), "longest_playback_gap_ms": max(gaps, default=0),
