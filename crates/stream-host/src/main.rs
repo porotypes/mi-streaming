@@ -2,6 +2,7 @@ mod audio;
 mod config;
 mod display;
 mod encoder;
+mod session_slot;
 #[path = "../../common/state_dir.rs"]
 mod state_dir;
 mod ui;
@@ -11,6 +12,7 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use config::{Cli, Commands, Start};
 use serde_json::{Value, json};
+use session_slot::SessionSlot;
 use std::{
     fs,
     io::{Read, Write},
@@ -85,7 +87,7 @@ fn main() -> Result<()> {
     println!(
         "TV: enter PC LAN IPv4 + this token. Desktop/audio captured only during a paired session."
     );
-    let active = Arc::new(AtomicBool::new(false));
+    let active = Arc::new(SessionSlot::default());
     let _panel = if cli.command.is_none() {
         Some(ui::spawn(
             &cli,
@@ -145,13 +147,6 @@ impl Drop for CountGuard {
         self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
-struct ActiveGuard(Arc<AtomicBool>);
-impl Drop for ActiveGuard {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
 struct Lines {
     stream: TcpStream,
     buffer: Vec<u8>,
@@ -223,7 +218,7 @@ fn client(
     peer: SocketAddr,
     cli: &Cli,
     token: &str,
-    active: Arc<AtomicBool>,
+    active: Arc<SessionSlot>,
     shutdown: Arc<AtomicBool>,
 ) -> Result<()> {
     let mut lines = Lines::new(stream)?;
@@ -259,15 +254,11 @@ fn client(
         );
         return Ok(());
     }
-    if active
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-        .is_err()
-    {
+    let Some(session) = active.claim() else {
         lines.error("PC is already streaming to another TV");
         return Ok(());
-    }
-    let _active = ActiveGuard(active);
-    let result = run_session(&mut lines, peer, cli, &start, shutdown);
+    };
+    let result = run_session(&mut lines, peer, cli, &start, shutdown, session.stop_flag());
     if let Err(e) = &result {
         lines.error(format!("{e:#}"));
     }
@@ -293,7 +284,11 @@ fn run_session(
     cli: &Cli,
     s: &Start,
     shutdown: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
 ) -> Result<()> {
+    if stop.load(Ordering::Relaxed) {
+        return Ok(());
+    }
     let session_id = random_u64()?;
     let udp = UdpSocket::bind(if peer.is_ipv4() {
         "0.0.0.0:0"
@@ -311,7 +306,9 @@ fn run_session(
     let capture = Capture {
         child: Arc::new(Mutex::new(child)),
     };
-    let stop = Arc::new(AtomicBool::new(false));
+    if stop.load(Ordering::Relaxed) {
+        return Ok(());
+    }
     let epoch = Instant::now();
     let audio_handle = if s.audio {
         let socket = udp.clone();
@@ -418,6 +415,9 @@ fn run_session(
     });
     // From this point all exit paths converge on teardown, including TCP write errors.
     let result = (|| -> Result<()> {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         lines.send(json!({"type":"started","session_id":format!("{session_id:016x}"),"width":s.width,"height":s.height,"fps":s.fps,"bitrate_mbps":s.bitrate_mbps,"audio":s.audio,"audio_rate":48000,"audio_channels":2}))?;
         println!(
             "Streaming to {peer}: {}x{}@{} {} Mbps audio={}",
@@ -427,7 +427,7 @@ fn run_session(
         let mut last_log = Instant::now();
         let mut previous = (0, 0);
         loop {
-            if shutdown.load(Ordering::Relaxed) {
+            if shutdown.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
                 break;
             }
             if video.is_finished() {

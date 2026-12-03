@@ -200,6 +200,12 @@ export default function App() {
             <DeviceRow icon={<Monitor />} title="这台电脑" detail={display.pc_ip || '尚未设置'} trailing={<Badge variant="secondary">{unavailable ? '离线' : '在线'}</Badge>} />
             <DeviceRow icon={<Tv />} title={deviceName} detail={display.tv_ip || '尚未设置'} trailing={connectButton} />
           </CardContent></Card>
+          {!streaming && <Card>
+            <CardHeader><CardTitle><h2>也可以用电视遥控器开播</h2></CardTitle></CardHeader>
+            <CardContent><p className="setting-description">{unavailable
+              ? '先让电脑端服务上线。电视已安装并保存连接配置后，可从电视发起串流。'
+              : '电视已安装并保存连接配置？保持此窗口打开，在电视端按「开始串流」。这个方式不需要 ADB 调试；电视使用自己保存的画质设置。'}</p></CardContent>
+          </Card>}
           <Card className="encoder-summary"><CardContent><div><Cpu size={19} /><span>{encoderName}</span><Badge variant="secondary">硬件编码</Badge></div><Button variant="ghost" size="sm" onClick={() => setView('diagnostics')}>诊断<ChevronRight /></Button></CardContent></Card>
           {action && <div className="current-action" role="status"><LoaderCircle size={16} className="animate-spin" />{actionLabels[action]}</div>}
         </>}

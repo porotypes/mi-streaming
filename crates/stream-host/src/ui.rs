@@ -1,5 +1,5 @@
 //! Loopback-only desktop control panel. ADB actions never accept arbitrary commands.
-use crate::{config::Cli, random_u64};
+use crate::{config::Cli, random_u64, session_slot::SessionSlot};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -92,7 +92,7 @@ struct Panel {
     state_dir: PathBuf,
     adb: PathBuf,
     apk: PathBuf,
-    streaming: Arc<AtomicBool>,
+    streaming: Arc<SessionSlot>,
     shutdown: Arc<AtomicBool>,
     port: u16,
     control_port: u16,
@@ -101,7 +101,7 @@ struct Panel {
 pub fn spawn(
     cli: &Cli,
     token: Arc<String>,
-    streaming: Arc<AtomicBool>,
+    streaming: Arc<SessionSlot>,
     shutdown: Arc<AtomicBool>,
 ) -> Result<thread::JoinHandle<()>> {
     let state_dir = crate::state_dir::current()?;
@@ -230,7 +230,7 @@ impl Panel {
         let s = self.state.lock().unwrap();
         let encoder = crate::encoder::status();
         let encoder_id = encoder.selected.map(|e| e.as_str());
-        json!({"version":env!("CARGO_PKG_VERSION"),"settings":s.settings,"adb_available":self.adb.exists(),"apk_available":self.apk.exists(),"busy":s.busy,"activity":s.activity,"device":s.device,"error":s.error,"streaming":self.streaming.load(Ordering::Relaxed),"encoder":encoder.selected.map(|e| e.label()),"encoder_error":encoder.error,"encoder_id":encoder_id})
+        json!({"version":env!("CARGO_PKG_VERSION"),"settings":s.settings,"adb_available":self.adb.exists(),"apk_available":self.apk.exists(),"busy":s.busy,"activity":s.activity,"device":s.device,"error":s.error,"streaming":self.streaming.is_active(),"encoder":encoder.selected.map(|e| e.label()),"encoder_error":encoder.error,"encoder_id":encoder_id})
     }
     fn handle(&self, mut request: Request) {
         let path = request.url().split('?').next().unwrap_or("/").to_owned();
@@ -379,10 +379,7 @@ impl Panel {
         if path == "/api/settings" {
             let settings: Settings = serde_json::from_value(value).context("设置格式无效")?;
             settings.validate(self.control_port)?;
-            anyhow::ensure!(
-                !self.streaming.load(Ordering::Relaxed),
-                "请先停止串流再修改设置"
-            );
+            anyhow::ensure!(!self.streaming.is_active(), "请先停止串流再修改设置");
             fs::write(
                 self.state_dir.join("desktop.json"),
                 serde_json::to_vec_pretty(&settings)?,
@@ -395,31 +392,27 @@ impl Panel {
             state.activity = "设置已保存".into();
             return Ok(());
         }
-        let settings = self.state.lock().unwrap().settings.clone();
-        settings.validate(self.control_port)?;
+        // Stopping is a local host operation, regardless of whether the
+        // session started on the TV or via desktop provisioning.
         if path == "/api/stop" {
-            self.run_adb(
-                &[
-                    "-s".into(),
-                    serial(&settings),
-                    "shell".into(),
-                    "am force-stop dev.mistream.tv".into(),
-                ],
-                Duration::from_secs(10),
-            )?;
-            self.state.lock().unwrap().activity = "电视接收端已停止".into();
+            let requested = self.streaming.request_stop();
+            self.state.lock().unwrap().activity = if requested {
+                "已请求停止电脑端串流"
+            } else {
+                "当前没有串流会话"
+            }
+            .into();
             return Ok(());
         }
+        let settings = self.state.lock().unwrap().settings.clone();
+        settings.validate(self.control_port)?;
         self.connect(&settings)?;
         if path == "/api/connect" {
             self.state.lock().unwrap().activity = "电视 ADB 已连接，可安装或开始串流".into();
             return Ok(());
         }
         if path == "/api/install" {
-            anyhow::ensure!(
-                !self.streaming.load(Ordering::Relaxed),
-                "请先停止串流再更新电视接收端"
-            );
+            anyhow::ensure!(!self.streaming.is_active(), "请先停止串流再更新电视接收端");
             anyhow::ensure!(self.apk.exists(), "缺少电视 APK，请运行 scripts/build.ps1");
             let apk = self.apk.canonicalize()?;
             let output = self.run_adb(
@@ -443,7 +436,7 @@ impl Panel {
         }
         // Match the PC's bundled receiver on every start, including an older installed TV app.
         anyhow::ensure!(
-            !self.streaming.load(Ordering::Relaxed),
+            !self.streaming.is_active(),
             "正在串流，请先停止后再开始新的会话"
         );
         {
