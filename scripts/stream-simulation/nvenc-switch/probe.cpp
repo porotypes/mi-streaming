@@ -1,0 +1,307 @@
+// Standalone synthetic-input NVENC benchmark. Not linked into Mi Streaming.
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
+#include <cuda.h>
+#include <nvEncodeAPI.h>
+
+namespace fs = std::filesystem;
+constexpr uint32_t Width = 2560, Height = 1440, Fps = 60, Count = 240, Step = 107;
+constexpr uint32_t High = 30000000, Low = 15000000;
+constexpr size_t Bytes = Width * Height * 3 / 2;
+using Clock = std::chrono::steady_clock;
+
+class Module {
+#ifdef _WIN32
+    HMODULE handle_;
+#else
+    void* handle_;
+#endif
+public:
+    explicit Module(const char* name) :
+#ifdef _WIN32
+        handle_(LoadLibraryExA(name, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32))
+#else
+        handle_(dlopen(name, RTLD_NOW | RTLD_LOCAL))
+#endif
+    {
+        if (!handle_) throw std::runtime_error(std::string("Missing NVIDIA driver library: ") + name);
+    }
+    ~Module() {
+#ifdef _WIN32
+        FreeLibrary(handle_);
+#else
+        dlclose(handle_);
+#endif
+    }
+    Module(const Module&) = delete;
+    template <typename T> T load(const char* name) {
+#ifdef _WIN32
+        auto symbol = GetProcAddress(handle_, name);
+#else
+        auto symbol = dlsym(handle_, name);
+#endif
+        if (!symbol) throw std::runtime_error(std::string("Missing NVIDIA driver symbol: ") + name);
+        return reinterpret_cast<T>(symbol);
+    }
+};
+
+void ensure(int code, const char* action) {
+    if (code != 0) throw std::runtime_error(std::string(action) + " status " + std::to_string(code));
+}
+
+class Driver {
+#ifdef _WIN32
+    Module cuda_{"nvcuda.dll"}, encode_{"nvEncodeAPI64.dll"};
+#else
+    Module cuda_{"libcuda.so.1"}, encode_{"libnvidia-encode.so.1"};
+#endif
+    using Version = NVENCSTATUS (NVENCAPI *)(uint32_t*);
+    using Create = NVENCSTATUS (NVENCAPI *)(NV_ENCODE_API_FUNCTION_LIST*);
+    decltype(&cuDevicePrimaryCtxRelease) release_ =
+        cuda_.load<decltype(release_)>("cuDevicePrimaryCtxRelease_v2");
+    decltype(&cuCtxSetCurrent) activate_ = cuda_.load<decltype(activate_)>("cuCtxSetCurrent");
+    CUdevice device_{};
+    CUcontext context_{};
+public:
+    NV_ENCODE_API_FUNCTION_LIST api{};
+    decltype(&cuMemAlloc) alloc = cuda_.load<decltype(alloc)>("cuMemAlloc_v2");
+    decltype(&cuMemFree) free = cuda_.load<decltype(free)>("cuMemFree_v2");
+    decltype(&cuMemcpyHtoD) upload = cuda_.load<decltype(upload)>("cuMemcpyHtoD_v2");
+
+    explicit Driver(int ordinal) {
+        uint32_t maxVersion = 0;
+        ensure(encode_.load<Version>("NvEncodeAPIGetMaxSupportedVersion")(&maxVersion), "NVENC version query");
+        if (maxVersion < (NVENCAPI_MAJOR_VERSION << 4 | NVENCAPI_MINOR_VERSION))
+            throw std::runtime_error("Driver does not support the NVENC API version used to build this tool");
+        api.version = NV_ENCODE_API_FUNCTION_LIST_VER;
+        ensure(encode_.load<Create>("NvEncodeAPICreateInstance")(&api), "NVENC entry points");
+        ensure(cuda_.load<decltype(&cuInit)>("cuInit")(0), "CUDA init");
+        ensure(cuda_.load<decltype(&cuDeviceGet)>("cuDeviceGet")(&device_, ordinal), "CUDA device");
+        char name[256]{};
+        ensure(cuda_.load<decltype(&cuDeviceGetName)>("cuDeviceGetName")(name, sizeof(name), device_), "GPU name");
+        int version = 0;
+        ensure(cuda_.load<decltype(&cuDriverGetVersion)>("cuDriverGetVersion")(&version), "CUDA driver version");
+        std::cout << "gpu=" << name << " cuda_driver_api=" << version << " nvenc_max_api="
+                  << (maxVersion >> 4) << '.' << (maxVersion & 15) << '\n';
+        ensure(cuda_.load<decltype(&cuDevicePrimaryCtxRetain)>("cuDevicePrimaryCtxRetain")(&context_, device_),
+               "CUDA primary context");
+        const int activated = activate_(context_);
+        if (activated != CUDA_SUCCESS) {
+            release_(device_);
+            ensure(activated, "CUDA activate");
+        }
+    }
+    ~Driver() {
+        activate_(nullptr);
+        release_(device_);
+    }
+    CUcontext context() const { return context_; }
+};
+
+class Session {
+    Driver& d_;
+    void* encoder_ = nullptr;
+    CUdeviceptr input_{};
+    NV_ENC_REGISTERED_PTR registered_{};
+    NV_ENC_OUTPUT_PTR output_{};
+    NV_ENC_CONFIG cfg_{};
+    NV_ENC_INITIALIZE_PARAMS init_{};
+
+public:
+    explicit Session(Driver& driver) : d_(driver) {
+        NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS params{};
+        params.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
+        params.apiVersion = NVENCAPI_VERSION;
+        params.device = d_.context();
+        params.deviceType = NV_ENC_DEVICE_TYPE_CUDA;
+        ensure(d_.api.nvEncOpenEncodeSessionEx(&params, &encoder_), "NVENC open");
+    }
+    ~Session() {
+        if (output_) d_.api.nvEncDestroyBitstreamBuffer(encoder_, output_);
+        if (registered_) d_.api.nvEncUnregisterResource(encoder_, registered_);
+        if (input_) d_.free(input_);
+        d_.api.nvEncDestroyEncoder(encoder_);
+    }
+    int capability(NV_ENC_CAPS field) {
+        NV_ENC_CAPS_PARAM caps{};
+        caps.version = NV_ENC_CAPS_PARAM_VER;
+        caps.capsToQuery = field;
+        int value = 0;
+        ensure(d_.api.nvEncGetEncodeCaps(encoder_, NV_ENC_CODEC_HEVC_GUID, &caps, &value), "HEVC cap query");
+        return value;
+    }
+    void initialize() {
+        NV_ENC_PRESET_CONFIG preset{};
+        preset.version = NV_ENC_PRESET_CONFIG_VER;
+        preset.presetCfg.version = NV_ENC_CONFIG_VER;
+        ensure(d_.api.nvEncGetEncodePresetConfigEx(encoder_, NV_ENC_CODEC_HEVC_GUID, NV_ENC_PRESET_P4_GUID,
+               NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, &preset), "NVENC preset");
+        cfg_ = preset.presetCfg;
+        cfg_.profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
+        cfg_.gopLength = 30;
+        cfg_.frameIntervalP = 1;
+        auto& rc = cfg_.rcParams;
+        rc.rateControlMode = NV_ENC_PARAMS_RC_CBR;
+        rc.averageBitRate = rc.maxBitRate = High;
+        rc.vbvBufferSize = rc.vbvInitialDelay = High / Fps;
+        rc.zeroReorderDelay = 1;
+        rc.enableLookahead = 0;
+        rc.lookaheadDepth = 0;
+        rc.multiPass = NV_ENC_MULTI_PASS_DISABLED;
+        auto& hevc = cfg_.encodeCodecConfig.hevcConfig;
+        hevc.idrPeriod = cfg_.gopLength;
+        hevc.outputAUD = hevc.repeatSPSPPS = 1;
+        hevc.enableFillerDataInsertion = hevc.enableIntraRefresh = 0;
+
+        init_.version = NV_ENC_INITIALIZE_PARAMS_VER;
+        init_.encodeGUID = NV_ENC_CODEC_HEVC_GUID;
+        init_.presetGUID = NV_ENC_PRESET_P4_GUID;
+        init_.tuningInfo = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
+        init_.encodeWidth = init_.darWidth = init_.maxEncodeWidth = Width;
+        init_.encodeHeight = init_.darHeight = init_.maxEncodeHeight = Height;
+        init_.frameRateNum = Fps;
+        init_.frameRateDen = 1;
+        init_.enablePTD = 1;
+        init_.encodeConfig = &cfg_;
+        ensure(d_.api.nvEncInitializeEncoder(encoder_, &init_), "NVENC initialize");
+
+        // Width is 256-byte aligned. UV follows the luma plane at the same pitch.
+        ensure(d_.alloc(&input_, Bytes), "CUDA input allocation");
+        NV_ENC_REGISTER_RESOURCE reg{};
+        reg.version = NV_ENC_REGISTER_RESOURCE_VER;
+        reg.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR;
+        reg.resourceToRegister = reinterpret_cast<void*>(input_);
+        reg.width = Width;
+        reg.height = Height;
+        reg.pitch = Width;
+        reg.bufferFormat = NV_ENC_BUFFER_FORMAT_NV12;
+        reg.bufferUsage = NV_ENC_INPUT_IMAGE;
+        ensure(d_.api.nvEncRegisterResource(encoder_, &reg), "NVENC register input");
+        registered_ = reg.registeredResource;
+        NV_ENC_CREATE_BITSTREAM_BUFFER buffer{};
+        buffer.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
+        ensure(d_.api.nvEncCreateBitstreamBuffer(encoder_, &buffer), "NVENC create output");
+        output_ = buffer.bitstreamBuffer;
+    }
+    long long reconfigure(bool reset) {
+        NV_ENC_RECONFIGURE_PARAMS params{};
+        params.version = NV_ENC_RECONFIGURE_PARAMS_VER;
+        auto next = cfg_;
+        next.rcParams.averageBitRate = next.rcParams.maxBitRate = Low;
+        params.reInitEncodeParams = init_;
+        params.reInitEncodeParams.encodeConfig = &next;
+        params.resetEncoder = params.forceIDR = reset;
+        const auto before = Clock::now();
+        ensure(d_.api.nvEncReconfigureEncoder(encoder_, &params), "NVENC reconfigure");
+        return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - before).count();
+    }
+    void encode(const std::vector<char>& frame, uint32_t i, uint32_t target, long long switchUs,
+                std::ofstream& bitstream, std::ofstream& trace) {
+        ensure(d_.upload(input_, frame.data(), Bytes), "CUDA upload");
+        NV_ENC_MAP_INPUT_RESOURCE map{};
+        map.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
+        map.registeredResource = registered_;
+        ensure(d_.api.nvEncMapInputResource(encoder_, &map), "NVENC map input");
+        NV_ENC_PIC_PARAMS pic{};
+        pic.version = NV_ENC_PIC_PARAMS_VER;
+        pic.inputBuffer = map.mappedResource;
+        pic.bufferFmt = map.mappedBufferFmt;
+        pic.inputWidth = Width;
+        pic.inputHeight = Height;
+        pic.inputPitch = Width;
+        pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
+        pic.frameIdx = i;
+        pic.inputTimeStamp = static_cast<uint64_t>(i) * 1000000 / Fps;
+        pic.outputBitstream = output_;
+
+        NV_ENC_LOCK_BITSTREAM locked{};
+        locked.version = NV_ENC_LOCK_BITSTREAM_VER;
+        locked.outputBitstream = output_;
+        const auto before = Clock::now();
+        try {
+            // NEED_MORE_INPUT is a failure for this single-buffer zero-reorder probe.
+            ensure(d_.api.nvEncEncodePicture(encoder_, &pic), "NVENC encode");
+            ensure(d_.api.nvEncLockBitstream(encoder_, &locked), "NVENC lock");
+        } catch (...) {
+            d_.api.nvEncUnmapInputResource(encoder_, map.mappedResource);
+            throw;
+        }
+        const auto encodeUs = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - before).count();
+        // Stream errors are checked after unlocking and unmapping.
+        bitstream.write(static_cast<const char*>(locked.bitstreamBufferPtr), locked.bitstreamSizeInBytes);
+        const auto unlock = d_.api.nvEncUnlockBitstream(encoder_, output_);
+        const auto unmap = d_.api.nvEncUnmapInputResource(encoder_, map.mappedResource);
+        ensure(unlock, "NVENC unlock");
+        ensure(unmap, "NVENC unmap");
+        if (locked.outputTimeStamp != pic.inputTimeStamp || !locked.bitstreamSizeInBytes)
+            throw std::runtime_error("Expected exactly one in-order nonempty AU for every frame");
+        trace << i << ',' << pic.inputTimeStamp << ',' << target << ',' << locked.bitstreamSizeInBytes
+              << ',' << encodeUs << ',' << switchUs << '\n';
+        if (!trace || !bitstream) throw std::runtime_error("Cannot write trace/bitstream");
+    }
+    void end() {
+        NV_ENC_PIC_PARAMS eos{};
+        eos.version = NV_ENC_PIC_PARAMS_VER;
+        eos.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
+        ensure(d_.api.nvEncEncodePicture(encoder_, &eos), "NVENC end");
+    }
+};
+
+void run(Driver& driver, const fs::path& input, const fs::path& out, const std::string& arm) {
+    std::ifstream source(input, std::ios::binary);
+    std::ofstream bitstream(out / (arm + ".hevc"), std::ios::binary);
+    std::ofstream trace(out / (arm + ".csv"));
+    if (!source || !bitstream || !trace) throw std::runtime_error("Cannot open benchmark files");
+    trace << "frame,pts_us,target_bps,au_bytes,encode_us,switch_us\n";
+    Session session(driver);
+    session.initialize();
+    std::vector<char> frame(Bytes);
+    const bool changes = arm != "steady";
+    for (uint32_t i = 0; i < Count; ++i) {
+        if (!source.read(frame.data(), frame.size())) throw std::runtime_error("Truncated NV12 fixture");
+        const auto switchUs = changes && i == Step ? session.reconfigure(arm == "forced") : -1;
+        session.encode(frame, i, changes && i >= Step ? Low : High, switchUs, bitstream, trace);
+    }
+    session.end();
+    bitstream.close();
+    trace.close();
+    if (!trace || !bitstream) throw std::runtime_error("Cannot finish writing trace/bitstream");
+}
+
+int main(int argc, char** argv) try {
+    if (argc != 3 && argc != 4) {
+        std::cerr << "usage: probe input-1440p60-240frames.nv12 new-output-directory [cuda-device-ordinal]\n";
+        return 2;
+    }
+    if (fs::file_size(argv[1]) != Count * Bytes)
+        throw std::runtime_error("Input must contain exactly 240 raw 2560x1440 NV12 frames");
+    Driver driver(argc == 4 ? std::stoi(argv[3]) : 0);
+    {
+        Session probe(driver);
+        if (!probe.capability(NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE))
+            throw std::runtime_error("GPU does not advertise HEVC dynamic bitrate changes");
+        // Capability probe only; no layered bitstream is produced.
+        std::cout << "hevc_temporal_svc=" << probe.capability(NV_ENC_CAPS_SUPPORT_TEMPORAL_SVC)
+                  << " max_temporal_layers=" << probe.capability(NV_ENC_CAPS_NUM_MAX_TEMPORAL_LAYERS) << '\n';
+    }
+    if (!fs::create_directory(argv[2])) throw std::runtime_error("Output directory already exists");
+    for (const auto* arm : {"steady", "rate-only", "forced"})
+        run(driver, argv[1], argv[2], arm);
+    return 0;
+} catch (const std::exception& e) {
+    std::cerr << e.what() << '\n';
+    return 1;
+}
