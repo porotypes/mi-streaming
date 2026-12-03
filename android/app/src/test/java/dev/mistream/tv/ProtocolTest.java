@@ -30,8 +30,27 @@ public final class ProtocolTest {
         hostileDatagrams();
         provisioningValidation();
         videoPacketLoss();
+        startupBannerWaitsForSubmission();
         System.out.println("Protocol tests passed (" + assertions + " assertions)");
     }
+    private static void startupBannerWaitsForSubmission() {
+        StartupBanner banner = new StartupBanner();
+        banner.begin(1);
+        check(!banner.dismiss(1) && !banner.submitted(1), "cannot skip handshake");
+        check(banner.accepted(1) && !banner.dismiss(1), "handshake alone must not hide the banner");
+        check(!banner.accepted(1), "repeated acceptance does not alter startup state");
+        banner.reset();
+        check(!banner.submitted(1) && !banner.dismiss(1), "Back/background cancels old work");
+        banner.begin(2);
+        check(!banner.accepted(1) && banner.accepted(2), "old acceptance cannot affect retry");
+        check(!banner.submitted(1) && !banner.dismiss(2), "old frame cannot complete retry");
+        check(banner.submitted(2) && !banner.submitted(2), "first Surface submission is one-shot");
+        banner.reset();
+        banner.begin(3);
+        check(banner.accepted(3) && banner.submitted(3), "next session has its own startup state");
+        check(!banner.dismiss(2) && banner.dismiss(3), "only current grace period can hide banner");
+    }
+
     private static void crossLanguageHeader() {
         byte[] fixture = unhex("4d535431010100010123456789abcdef102030400000000101020304050607080000000300030000aabbcc");
         Wire.Packet packet = Wire.parse(fixture, fixture.length, SESSION);

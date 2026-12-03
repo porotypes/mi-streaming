@@ -48,6 +48,7 @@ final class VideoDecoder implements AutoCloseable {
     private final ArrayBlockingQueue<Work> queue = new ArrayBlockingQueue<>(2);
     private final MediaCodec codec;
     private final Listener listener;
+    private final Runnable firstFrameSubmitted;
     private final Thread worker;
     private final HandlerThread renderThread = new HandlerThread("mi-render-timing");
     private final Object renderLock = new Object();
@@ -64,8 +65,9 @@ final class VideoDecoder implements AutoCloseable {
     volatile int outputWidth, outputHeight;
     final String codecName;
 
-    VideoDecoder(Surface surface, int width, int height, int fps, Listener listener) throws Exception {
+    VideoDecoder(Surface surface, int width, int height, int fps, Listener listener, Runnable firstFrameSubmitted) throws Exception {
         this.listener = listener;
+        this.firstFrameSubmitted = firstFrameSubmitted;
         codecName = chooseDecoder(width, height, fps);
         codec = MediaCodec.createByCodecName(codecName);
         try {
@@ -218,7 +220,9 @@ final class VideoDecoder implements AutoCloseable {
             trackRelease(latestPts, arrival, releaseNs, codecGeneration);
             codec.releaseOutputBuffer(latest, releaseNs);
             if (arrival != null) decodeMs = (System.nanoTime() - arrival) / 1_000_000.0;
-            rendered++;
+            // The startup milestone is successful Surface submission, not physical
+            // presentation or the optional render-timing callback.
+            if (++rendered == 1) firstFrameSubmitted.run();
         }
     }
 

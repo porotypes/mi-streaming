@@ -1,3 +1,4 @@
 <resources>
-    <string name="connected_status">%1$s\n确定键查看统计 · 返回键断开</string>
+    <string name="waiting_for_picture_status">电脑已连接，正在等待画面\n%1$s\n返回键可取消</string>
+    <string name="picture_submitted_status">确定键切换统计 · 返回键断开</string>
 </resources>

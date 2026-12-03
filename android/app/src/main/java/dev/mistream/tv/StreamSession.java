@@ -18,6 +18,7 @@ import java.util.Locale;
 final class StreamSession implements AutoCloseable {
     interface Listener {
         void connected(String description);
+        void firstFrameSubmitted();
         void closed(String reason);
     }
     static final class Config {
@@ -65,7 +66,8 @@ final class StreamSession implements AutoCloseable {
             udpSocket.setSoTimeout(5);
             // Firmware codec initialization can take hundreds of ms. Finish it before asking
             // the PC to start capture, otherwise the first I-frame overflows the UDP socket.
-            VideoDecoder video = new VideoDecoder(surface, config.width, config.height, 60, this::fail);
+            VideoDecoder video = new VideoDecoder(surface, config.width, config.height, 60, this::fail,
+                    () -> { if (running) listener.firstFrameSubmitted(); });
             decoder = video;
             if (config.audio) audio = new AudioPlayer(this::fail);
             if (!running) return;
@@ -101,8 +103,10 @@ final class StreamSession implements AutoCloseable {
                 AudioPlayer player = audio; if (player != null) player.offer(bytes, discontinuity);
             });
             receiver = new Thread(() -> receive(udpSocket, socket.getInetAddress(), session), "mi-udp-receive");
-            receiver.start();
+            // Queue acceptance before media can reach the decoder, so a fast first
+            // frame cannot overtake the waiting-for-picture update on the UI thread.
             listener.connected(width + " × " + height + " · 60 fps · HEVC" + (audioEnabled ? " · PCM 音频" : " · 静音"));
+            receiver.start();
             socket.setSoTimeout(500);
             long lastPing = 0, pendingPing = 0, lastReply = System.nanoTime();
             while (running) {

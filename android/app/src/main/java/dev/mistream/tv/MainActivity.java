@@ -60,7 +60,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             }
         }
     };
-    private final Runnable hideStatus = () -> { if (session != null) status.setVisibility(View.GONE); };
+    private final StartupBanner startupBanner = new StartupBanner();
+    private Runnable hideStatus;
 
     @Override public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -220,8 +221,18 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             @Override public void connected(String description) {
                 runOnUiThread(() -> {
                     if (generation != connectionGeneration || session == null) return;
-                    status.setText(getString(R.string.connected_status, description));
-                    handler.postDelayed(hideStatus, 4000);
+                    if (startupBanner.accepted(generation))
+                        status.setText(getString(R.string.waiting_for_picture_status, description));
+                });
+            }
+            @Override public void firstFrameSubmitted() {
+                runOnUiThread(() -> {
+                    if (!startupBanner.submitted(generation)) return;
+                    status.setText(R.string.picture_submitted_status);
+                    hideStatus = () -> {
+                        if (startupBanner.dismiss(generation)) status.setVisibility(View.GONE);
+                    };
+                    handler.postDelayed(hideStatus, 1500);
                 });
             }
             @Override public void closed(String reason) {
@@ -233,6 +244,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 });
             }
         });
+        startupBanner.begin(generation);
         setupLayer.setVisibility(View.GONE); surface.requestFocus();
         status.setText("正在连接电脑并初始化 HEVC 硬解…\n返回键可取消"); status.setVisibility(View.VISIBLE);
         showStats = statsEnabled.isChecked();
@@ -249,7 +261,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         connectionGeneration++; session = null; closingSessions++; active.close(); restoreSetup(message);
     }
     private void restoreSetup(String message) {
-        handler.removeCallbacks(statsTick); handler.removeCallbacks(hideStatus);
+        startupBanner.reset();
+        if (hideStatus != null) {
+            handler.removeCallbacks(hideStatus);
+            hideStatus = null;
+        }
+        handler.removeCallbacks(statsTick);
         setupLayer.setVisibility(View.VISIBLE); status.setVisibility(View.GONE); stats.setVisibility(View.GONE);
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         preferLowLatencyDisplay(false);
@@ -274,7 +291,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         int gravity = (corner < 2 ? Gravity.TOP : Gravity.BOTTOM) | (corner % 2 == 0 ? Gravity.LEFT : Gravity.RIGHT);
         FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(-2, -2, gravity);
         params.setMargins(dp(24), dp(24), dp(24), dp(24)); stats.setLayoutParams(params);
-        // Keep the short-lived connection banner away from an enabled upper-left overlay.
+        // Keep the startup banner away from an enabled upper-left overlay.
         FrameLayout.LayoutParams statusParams = (FrameLayout.LayoutParams) status.getLayoutParams();
         statusParams.gravity = Gravity.TOP | (showStats && corner == 0 ? Gravity.RIGHT : Gravity.LEFT);
         status.setLayoutParams(statusParams);
