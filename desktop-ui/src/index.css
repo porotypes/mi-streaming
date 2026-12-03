@@ -213,3 +213,7 @@ h1 { font-size: 27px; font-weight: 650; letter-spacing: -.6px; line-height: 1.3;
 @media (max-width: 1000px) { .stats-settings { gap: 20px; } }
 @media (max-width: 800px) { .stats-settings { grid-template-columns: 1fr; } .tv-preview { max-width: 360px; width: 100%; } }
 @media (max-width: 520px) { .app-shell { display: flex; flex-direction: column; } .sidebar { flex: 0 0 60px; } .workspace { flex: 1; } .titlebar-caption, .titlebar-status { display: none; } .titlebar-drag { padding-left: 16px; } .titlebar-name { font-size: 13px; } .window-button { width: 36px; } }
+
+.pc-address-suggestion { display: grid; gap: 7px; }
+.pc-address-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.pc-address-suggestion .field-hint { color: var(--muted-foreground); font-size: 12px; line-height: 1.5; }

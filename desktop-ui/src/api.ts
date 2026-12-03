@@ -46,20 +46,34 @@ export function readToken() {
   }
 }
 
-export async function requestStatus(token: string, path = '/api/status', body?: Settings | Record<string, never>): Promise<Status> {
+async function panelJson(token: string, path: string, body?: object, signal?: AbortSignal) {
   const response = await fetch(path, {
     method: body === undefined ? 'GET' : 'POST',
     headers: { 'X-Mi-Token': token, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
     cache: 'no-store',
+    signal,
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   })
   if (response.status === 401 || response.status === 403) {
     throw new Error('连接凭据已过期，请重新打开 Mi Stream。')
   }
   const data = await response.json().catch(() => { throw new Error('电脑端没有返回有效响应，请确认 Mi Stream 正在运行。') })
-  if (!response.ok) throw new Error(typeof data.error === 'string' ? data.error : '操作未完成，请重试。')
-  if (!data.settings || typeof data.streaming !== 'boolean') throw new Error('电脑端状态不完整，请重新打开控制台。')
+  if (!response.ok) throw new Error(typeof data?.error === 'string' ? data.error : '操作未完成，请重试。')
+  return data
+}
+
+export async function requestStatus(token: string, path = '/api/status', body?: Settings | Record<string, never>): Promise<Status> {
+  const data = await panelJson(token, path, body)
+  if (!data?.settings || typeof data.streaming !== 'boolean') throw new Error('电脑端状态不完整，请重新打开控制台。')
   return data as Status
+}
+
+export async function suggestPcAddress(token: string, tvIp: string, signal: AbortSignal): Promise<string> {
+  const data = await panelJson(token, '/api/pc-address', { tv_ip: tvIp.trim() }, signal)
+  if (typeof data?.pc_ip !== 'string' || !validIPv4(data.pc_ip)) {
+    throw new Error('电脑端没有返回有效的 IPv4 建议。')
+  }
+  return data.pc_ip
 }
 
 export function validIPv4(value: string) {

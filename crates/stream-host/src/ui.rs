@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::{
     fs,
     io::Read,
-    net::{Ipv4Addr, UdpSocket},
+    net::{Ipv4Addr, SocketAddr, UdpSocket},
     path::PathBuf,
     process::{Command, Stdio},
     sync::{
@@ -114,7 +114,7 @@ pub fn spawn(
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_else(|| Settings {
             tv_ip: String::new(),
-            pc_ip: local_address("192.168.1.1"),
+            pc_ip: String::new(),
             port: cli.port,
             width: 2560,
             height: 1440,
@@ -127,7 +127,7 @@ pub fn spawn(
     settings.port = cli.port;
     if settings.validate(cli.port).is_err() {
         settings.tv_ip = String::new();
-        settings.pc_ip = local_address("192.168.1.1");
+        settings.pc_ip.clear();
         settings.width = 2560;
         settings.height = 1440;
         settings.fps = 60;
@@ -191,15 +191,46 @@ pub fn spawn(
     }))
 }
 
-fn local_address(tv: &str) -> String {
-    UdpSocket::bind("0.0.0.0:0")
-        .ok()
-        .and_then(|s| {
-            s.connect((tv, 5555)).ok()?;
-            Some(s.local_addr().ok()?.ip().to_string())
-        })
-        .unwrap_or_else(|| "192.168.1.100".into())
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PcAddressRequest {
+    tv_ip: String,
 }
+
+fn lan_unicast(ip: Ipv4Addr) -> bool {
+    // Allow routed and link-local IPv4, but not current-network, loopback, or multicast/reserved.
+    let first = ip.octets()[0];
+    first != 0 && !ip.is_loopback() && first < 224
+}
+
+fn source_for_tv(tv: Ipv4Addr) -> Option<Ipv4Addr> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    // UDP connect selects a local source. No application packet is sent, no DNS
+    // is used, and a result does not mean the TV can connect back to this PC.
+    socket.connect((tv, 5555)).ok()?;
+    match socket.local_addr().ok()? {
+        SocketAddr::V4(address) => Some(*address.ip()),
+        SocketAddr::V6(_) => None,
+    }
+}
+
+fn suggest_pc_address(
+    value: Value,
+    lookup: impl FnOnce(Ipv4Addr) -> Option<Ipv4Addr>,
+) -> Result<Ipv4Addr> {
+    let request: PcAddressRequest = serde_json::from_value(value).context("缺少电视 IPv4 地址")?;
+    let tv = request
+        .tv_ip
+        .trim()
+        .parse::<Ipv4Addr>()
+        .ok()
+        .filter(|ip| lan_unicast(*ip))
+        .context("请填写电视的单播 IPv4 地址（例如 192.168.31.184）")?;
+    lookup(tv)
+        .filter(|ip| lan_unicast(*ip) && *ip != tv)
+        .context("电脑没有找到可用于这个电视地址的 IPv4。请检查网络，或手动填写电脑地址。")
+}
+
 fn adb_path() -> PathBuf {
     let mut candidates = vec![PathBuf::from("tools/adb/adb.exe")];
     for name in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
@@ -282,6 +313,7 @@ impl Panel {
                 return;
             }
             if ![
+                "/api/pc-address",
                 "/api/settings",
                 "/api/connect",
                 "/api/install",
@@ -311,6 +343,13 @@ impl Panel {
                     return;
                 }
             };
+            if path == "/api/pc-address" {
+                match suggest_pc_address(value, source_for_tv) {
+                    Ok(ip) => respond_json(request, 200, json!({"pc_ip": ip.to_string()})),
+                    Err(e) => respond_json(request, 400, json!({"error": e.to_string()})),
+                }
+                return;
+            }
             {
                 let mut state = self.state.lock().unwrap();
                 if state.busy {
@@ -626,6 +665,51 @@ fn respond_json(request: Request, status: u16, value: Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pc_address_comes_from_route_for_the_actual_tv() {
+        for (tv, expected) in [
+            ("192.168.31.184", "192.168.31.24"),
+            ("10.0.8.51", "10.0.8.10"),
+        ] {
+            let expected: Ipv4Addr = expected.parse().unwrap();
+            let result = suggest_pc_address(json!({"tv_ip": format!(" {tv} ")}), |target| {
+                assert_eq!(target.to_string(), tv);
+                Some(expected)
+            })
+            .unwrap();
+            assert_eq!(result, expected);
+        }
+    }
+
+    #[test]
+    fn pc_address_rejects_non_unicast_and_never_guesses_a_source() {
+        for value in [
+            json!({}),
+            json!({"tv_ip":123}),
+            json!({"tv_ip":"192.168.1.2", "port":80}),
+            json!({"tv_ip":""}),
+            json!({"tv_ip":"tv.local"}),
+            json!({"tv_ip":"192.168.1.2:5555"}),
+            json!({"tv_ip":"0.0.0.0"}),
+            json!({"tv_ip":"127.0.0.1"}),
+            json!({"tv_ip":"224.1.2.3"}),
+            json!({"tv_ip":"255.255.255.255"}),
+        ] {
+            assert!(
+                suggest_pc_address(value, |_| panic!("invalid input reached route lookup"))
+                    .is_err()
+            );
+        }
+        for source in [
+            None,
+            Some(Ipv4Addr::UNSPECIFIED),
+            Some(Ipv4Addr::LOCALHOST),
+            Some(Ipv4Addr::new(192, 168, 1, 2)),
+        ] {
+            assert!(suggest_pc_address(json!({"tv_ip":"192.168.1.2"}), |_| source).is_err());
+        }
+    }
+
     #[test]
     fn rejects_shell_or_uri_ip_and_bad_profiles() {
         let mut s = Settings {

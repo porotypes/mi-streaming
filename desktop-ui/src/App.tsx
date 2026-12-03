@@ -12,6 +12,7 @@ import {
 import { defaultSettings, normalizeSettings, readToken, requestStatus, validIPv4, type Settings, type Status } from './api'
 import { cn } from './lib/utils'
 import { Titlebar } from './components/titlebar'
+import { PcAddressSuggestion } from './components/pc-address-suggestion'
 
 type Action = 'connect' | 'install' | 'start' | 'stop' | 'settings'
 type View = 'overview' | 'settings' | 'diagnostics'
@@ -210,6 +211,7 @@ export default function App() {
               <div className="field"><Label htmlFor="tv-ip">电视 IP 地址</Label><Input id="tv-ip" value={form.tv_ip} onChange={e => change('tv_ip', e.target.value)} placeholder="192.168.31.184" spellCheck={false} autoComplete="off" inputMode="decimal" aria-invalid={form.tv_ip !== '' && !validIPv4(form.tv_ip)} disabled={busy || streaming} /></div>
               <div className="field"><Label htmlFor="pc-ip">电脑局域网 IP</Label><Input id="pc-ip" value={form.pc_ip} onChange={e => change('pc_ip', e.target.value)} placeholder="192.168.31.241" spellCheck={false} autoComplete="off" inputMode="decimal" aria-invalid={form.pc_ip !== '' && !validIPv4(form.pc_ip)} disabled={busy || streaming} /></div>
               <div className="field"><Label htmlFor="port">串流端口</Label><Input id="port" value={form.port} readOnly title="通过电脑端启动参数 --port 修改" /></div>
+              <PcAddressSuggestion token={token} tvIp={form.tv_ip} pcIp={form.pc_ip} disabled={busy || streaming || unavailable} onApply={ip => change('pc_ip', ip)} />
             </CardContent></Card>
             <Card><CardHeader><CardTitle><h2>画质与声音</h2></CardTitle></CardHeader><CardContent className="fields">
               <div className="field"><Label htmlFor="resolution">分辨率</Label><Select value={String(form.height)} disabled={busy || streaming} onValueChange={value => { dirtyRef.current = true; setForm(previous => ({ ...previous, width: value === '1440' ? 2560 : 1920, height: Number(value) })); setNotice(null) }}><SelectTrigger id="resolution"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="1440">2K · 2560 × 1440</SelectItem><SelectItem value="1080">1080p · 1920 × 1080</SelectItem></SelectContent></Select></div>
