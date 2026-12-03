@@ -1,6 +1,85 @@
 //! Session-scoped display cadence. Never persist a new Windows display default.
 use crate::config::Cli;
 use anyhow::Result;
+use serde::Serialize;
+
+#[derive(Clone, Copy)]
+pub struct CaptureSource {
+    adapter: u32,
+    monitor: u32,
+    test_pattern: bool,
+}
+
+impl From<&Cli> for CaptureSource {
+    fn from(cli: &Cli) -> Self {
+        Self {
+            adapter: cli.adapter,
+            monitor: cli.monitor,
+            test_pattern: cli.test_pattern,
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Serialize)]
+struct DisplayMode {
+    width: u32,
+    height: u32,
+    hz: Option<u32>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum DisplayReading {
+    #[cfg(any(windows, test))]
+    Active {
+        device: String,
+        mode: Option<DisplayMode>,
+    },
+    #[cfg(any(windows, test))]
+    NotAttached,
+    #[cfg(any(windows, test))]
+    Unavailable,
+    #[cfg(any(not(windows), test))]
+    Unsupported,
+    TestPattern,
+}
+
+#[derive(Serialize)]
+pub struct CaptureDisplay {
+    adapter: u32,
+    monitor: u32,
+    #[serde(flatten)]
+    reading: DisplayReading,
+}
+
+impl CaptureSource {
+    pub fn describe(self) -> CaptureDisplay {
+        self.describe_with(read_display)
+    }
+
+    fn describe_with(self, query: impl FnOnce(Self) -> DisplayReading) -> CaptureDisplay {
+        CaptureDisplay {
+            adapter: self.adapter,
+            monitor: self.monitor,
+            reading: if self.test_pattern {
+                DisplayReading::TestPattern
+            } else {
+                query(self)
+            },
+        }
+    }
+}
+
+#[cfg(windows)]
+fn read_display(source: CaptureSource) -> DisplayReading {
+    platform::read_display(source)
+}
+
+#[cfg(not(windows))]
+fn read_display(_source: CaptureSource) -> DisplayReading {
+    DisplayReading::Unsupported
+}
 
 // EnumDisplaySettings reports integer Hz (59 commonly represents 59.94).
 // Preserve those nominal 60/120 modes instead of switching on every session.
@@ -29,7 +108,7 @@ fn preferred_rate(current: u32, fps: u32, supported: impl IntoIterator<Item = u3
 mod platform {
     use super::*;
     use anyhow::{Context, ensure};
-    use serde::{Deserialize, Serialize};
+    use serde::Deserialize;
     use std::{
         fs,
         io::Write,
@@ -40,7 +119,7 @@ mod platform {
         Win32::{
             Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, STILL_ACTIVE},
             Graphics::{
-                Dxgi::{CreateDXGIFactory1, IDXGIFactory1},
+                Dxgi::{CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, IDXGIFactory1},
                 Gdi::{
                     CDS_TEST, CDS_TYPE, ChangeDisplaySettingsExW, DEVMODEW, DISP_CHANGE_SUCCESSFUL,
                     DM_DISPLAYFREQUENCY, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_MODE,
@@ -161,24 +240,52 @@ mod platform {
             .collect()
     }
 
-    fn device(cli: &Cli) -> Result<String> {
+    // Shared output selection for the passive UI and the session refresh guard.
+    fn find_device(source: CaptureSource) -> Result<Option<String>> {
         let factory: IDXGIFactory1 =
             unsafe { CreateDXGIFactory1() }.context("Create DXGI factory")?;
-        let adapter =
-            unsafe { factory.EnumAdapters1(cli.adapter) }.context("Select capture adapter")?;
-        let output =
-            unsafe { adapter.EnumOutputs(cli.monitor) }.context("Select capture monitor")?;
+        let adapter = match unsafe { factory.EnumAdapters1(source.adapter) } {
+            Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => return Ok(None),
+            result => result.context("Select capture adapter")?,
+        };
+        let output = match unsafe { adapter.EnumOutputs(source.monitor) } {
+            Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => return Ok(None),
+            result => result.context("Select capture monitor")?,
+        };
         let desc = unsafe { output.GetDesc() }.context("Read capture display name")?;
-        ensure!(
-            desc.AttachedToDesktop.as_bool(),
-            "Capture monitor is not attached to the desktop"
-        );
+        if !desc.AttachedToDesktop.as_bool() {
+            return Ok(None);
+        }
         let end = desc
             .DeviceName
             .iter()
             .position(|&c| c == 0)
             .unwrap_or(desc.DeviceName.len());
-        Ok(String::from_utf16_lossy(&desc.DeviceName[..end]))
+        ensure!(end != 0, "Empty capture display name");
+        Ok(Some(String::from_utf16_lossy(&desc.DeviceName[..end])))
+    }
+
+    fn device(cli: &Cli) -> Result<String> {
+        find_device(cli.into())?
+            .context("Capture adapter/output not found or not attached to the desktop")
+    }
+
+    pub(super) fn read_display(source: CaptureSource) -> DisplayReading {
+        match find_device(source) {
+            Ok(Some(device)) => {
+                let mode = current(&device).ok().and_then(|mode| {
+                    (mode.dmPelsWidth != 0 && mode.dmPelsHeight != 0).then_some(DisplayMode {
+                        width: mode.dmPelsWidth,
+                        height: mode.dmPelsHeight,
+                        // Windows returns 0 or 1 when the hardware default is used.
+                        hz: (mode.dmDisplayFrequency > 1).then_some(mode.dmDisplayFrequency),
+                    })
+                });
+                DisplayReading::Active { device, mode }
+            }
+            Ok(None) => DisplayReading::NotAttached,
+            Err(_) => DisplayReading::Unavailable,
+        }
     }
 
     fn set(device: &str, mode: &DEVMODEW) -> Result<()> {
@@ -475,6 +582,63 @@ pub fn recover() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn passive_display_status_preserves_cli_selection_and_does_not_guess() {
+        use clap::Parser;
+        use serde_json::{json, to_value};
+
+        let cli = Cli::parse_from([
+            "host",
+            "--adapter",
+            "1",
+            "--monitor",
+            "2",
+            "--nvenc-gpu",
+            "4",
+        ]);
+        let source = CaptureSource::from(&cli);
+        let device = r"\\.\DISPLAY3";
+        let active = source.describe_with(|s| {
+            assert_eq!((s.adapter, s.monitor), (1, 2));
+            DisplayReading::Active {
+                device: device.into(),
+                mode: Some(DisplayMode {
+                    width: 2560,
+                    height: 1440,
+                    hz: Some(144),
+                }),
+            }
+        });
+        assert_eq!(
+            to_value(active).unwrap(),
+            json!({
+                "state": "active", "adapter": 1, "monitor": 2, "device": device,
+                "mode": { "width": 2560, "height": 1440, "hz": 144 }
+            })
+        );
+        for (reading, state) in [
+            (DisplayReading::NotAttached, "not_attached"),
+            (DisplayReading::Unavailable, "unavailable"),
+            (DisplayReading::Unsupported, "unsupported"),
+        ] {
+            assert_eq!(
+                to_value(source.describe_with(|_| reading)).unwrap(),
+                json!({
+                    "state": state, "adapter": 1, "monitor": 2
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn synthetic_source_never_queries_windows_display() {
+        use clap::Parser;
+
+        let cli = Cli::parse_from(["host", "--test-pattern"]);
+        let display = CaptureSource::from(&cli).describe_with(|_| panic!("unexpected enumeration"));
+        assert!(matches!(display.reading, DisplayReading::TestPattern));
+    }
+
     #[test]
     fn preserves_aligned_rates_and_nominal_ntsc_rates() {
         for hz in [59, 60, 119, 120, 180, 240] {

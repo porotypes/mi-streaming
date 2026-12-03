@@ -96,6 +96,7 @@ struct Panel {
     shutdown: Arc<AtomicBool>,
     port: u16,
     control_port: u16,
+    capture_source: crate::display::CaptureSource,
 }
 
 pub fn spawn(
@@ -159,6 +160,7 @@ pub fn spawn(
         shutdown: shutdown.clone(),
         port: cli.ui_port,
         control_port: cli.port,
+        capture_source: cli.into(),
     });
     println!(
         "PC 控制台: http://127.0.0.1:{} (授权链接保存在 {})",
@@ -227,10 +229,11 @@ fn hide(c: &mut Command) {
 
 impl Panel {
     fn status(&self) -> Value {
+        let capture_display = self.capture_source.describe();
         let s = self.state.lock().unwrap();
         let encoder = crate::encoder::status();
         let encoder_id = encoder.selected.map(|e| e.as_str());
-        json!({"version":env!("CARGO_PKG_VERSION"),"settings":s.settings,"adb_available":self.adb.exists(),"apk_available":self.apk.exists(),"busy":s.busy,"activity":s.activity,"device":s.device,"error":s.error,"streaming":self.streaming.load(Ordering::Relaxed),"encoder":encoder.selected.map(|e| e.label()),"encoder_error":encoder.error,"encoder_id":encoder_id})
+        json!({"version":env!("CARGO_PKG_VERSION"),"settings":s.settings,"adb_available":self.adb.exists(),"apk_available":self.apk.exists(),"busy":s.busy,"activity":s.activity,"device":s.device,"error":s.error,"streaming":self.streaming.load(Ordering::Relaxed),"encoder":encoder.selected.map(|e| e.label()),"encoder_error":encoder.error,"encoder_id":encoder_id,"capture_display":capture_display})
     }
     fn handle(&self, mut request: Request) {
         let path = request.url().split('?').next().unwrap_or("/").to_owned();

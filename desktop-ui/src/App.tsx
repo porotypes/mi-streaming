@@ -9,7 +9,7 @@ import {
   Badge, Button, Card, CardContent, CardHeader, CardTitle, Input, Label,
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue, Switch,
 } from './components/ui'
-import { defaultSettings, normalizeSettings, readToken, requestStatus, validIPv4, type Settings, type Status } from './api'
+import { defaultSettings, normalizeSettings, readToken, requestStatus, validIPv4, type CaptureDisplay, type Settings, type Status } from './api'
 import { cn } from './lib/utils'
 import { Titlebar } from './components/titlebar'
 
@@ -34,6 +34,31 @@ function errorMessage(error: unknown) {
 }
 function savedTheme() {
   try { return localStorage.getItem('mi-stream-theme') === 'dark' } catch { return false }
+}
+
+function CaptureDisplaySummary({ source, mapped }: { source: CaptureDisplay; mapped: boolean }) {
+  if (source.state === 'unsupported') return null
+  const output = `适配器 ${source.adapter} / 输出 ${source.monitor}`
+  return <Card className="capture-display">
+    <Monitor size={18} aria-hidden="true" />
+    <div>
+      <h3>{source.state === 'test_pattern' ? '测试画面' : '配置的显示输出'}</h3>
+      {source.state === 'test_pattern' ? <p>使用合成画面，不采集桌面，也不调整显示器刷新率。</p>
+        : <>
+          <p>
+            {output}{source.state === 'active' && <> · <span className="display-device">{source.device}</span></>}
+            {source.state === 'active' && source.mode && <> · {source.mode.width} × {source.mode.height}{source.mode.hz && ` · ${source.mode.hz} Hz`}</>}
+            {source.state === 'active' && !source.mode && ' · 读不到当前显示模式'}
+            {source.state === 'not_attached' && ' · 未找到已连接到桌面的输出'}
+            {source.state === 'unavailable' && ' · 暂时无法读取 Windows 显示输出'}
+          </p>
+          {source.state === 'active' && <p>
+            {!mapped && '这是 Windows 的输出信息，不代表编码后端已确认采集该屏。'}
+            开播时可能临时调整此屏刷新率，正常停止后恢复。
+          </p>}
+        </>}
+    </div>
+  </Card>
 }
 
 export default function App() {
@@ -196,6 +221,7 @@ export default function App() {
             <div className="section-heading"><h2>串流预设</h2><Button variant="ghost" size="sm" onClick={() => setView('settings')}>调整<ChevronRight /></Button></div>
             <div className="metric-grid"><Metric label="目标分辨率" value={display.height === 1440 ? '2K' : '1080p'} /><Metric label="目标帧率" value={String(display.fps)} unit="FPS" /><Metric label="目标码率" value={String(display.bitrate_mbps)} unit="Mbps" /><Metric label="视频编码" value="HEVC" /></div>
           </section>
+          {!unavailable && status?.capture_display && <CaptureDisplaySummary source={status.capture_display} mapped={status.encoder_id === 'nvenc'} />}
           <Card className="devices-card"><CardHeader className="section-card-header"><CardTitle><h2>连接设备</h2></CardTitle><Button variant="ghost" size="sm" onClick={() => setView('settings')}>编辑<ChevronRight /></Button></CardHeader><CardContent className="device-list">
             <DeviceRow icon={<Monitor />} title="这台电脑" detail={display.pc_ip || '尚未设置'} trailing={<Badge variant="secondary">{unavailable ? '离线' : '在线'}</Badge>} />
             <DeviceRow icon={<Tv />} title={deviceName} detail={display.tv_ip || '尚未设置'} trailing={connectButton} />

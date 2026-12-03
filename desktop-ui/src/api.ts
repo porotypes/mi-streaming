@@ -11,6 +11,11 @@ export interface Settings {
   statsCorner: 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right'
 }
 
+export type CaptureDisplay = { adapter: number; monitor: number } & (
+  | { state: 'active'; device: string; mode: { width: number; height: number; hz: number | null } | null }
+  | { state: 'not_attached' | 'unavailable' | 'unsupported' | 'test_pattern' }
+)
+
 export interface Status {
   version: string
   settings: Settings
@@ -21,6 +26,8 @@ export interface Status {
   device?: { state: string; model?: string; api?: string | number } | null
   error?: string | null
   streaming: boolean
+  capture_display?: CaptureDisplay
+  encoder_id?: string | null
   encoder?: string
   encoder_error?: string | null
 }

@@ -118,6 +118,7 @@ try {
     $status = Invoke-TestApi $instance '/api/status'
     Assert-Check ($status.Code -eq 200) 'Authenticated status request failed.'
     $statusBody = $status.Body | ConvertFrom-Json
+    Assert-Check ($statusBody.capture_display.state -eq 'test_pattern') 'Synthetic test must not report a captured desktop display.'
     Assert-Check ($statusBody.adb_available -and $statusBody.apk_available) 'Packaged ADB or TV APK is unavailable.'
     Assert-Check ((Invoke-TestApi $instance '/api/shutdown' 'POST' -NoAuth).Code -eq 401) 'Unauthenticated shutdown was not rejected.'
     Assert-Check ((Invoke-TestApi $instance '/api/shutdown' 'POST' -Origin 'https://example.com').Code -eq 403) 'Foreign-origin shutdown was not rejected.'
