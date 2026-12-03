@@ -151,6 +151,15 @@ cd mi-streaming
 - `-DirectoryOnly`：仅生成目录包；运行该目录包需要已安装的 WebView2 Runtime。
 - `-Force`：替换已有的 `artifacts/MiStreaming` 打包目录。
 
+发布目录包前，可用 Python 3 核对 ZIP 内的组件、大小和 SHA-256，无需解压或启动其中的程序：
+
+```powershell
+python .\scripts\verify-package.py .\artifacts\MiStreaming-windows-x64.zip
+```
+
+检查失败返回非零退出码。此检查用于发现漏文件或内容损坏，不验证发布者身份，
+也不适用于单文件 `MiStreaming.exe`。
+
 构建脚本生成的 APK 使用 Android debug 签名。正式分发请配置自己的发布签名，并遵循[第三方组件的许可要求](THIRD_PARTY.md)。
 
 ## 命令行与诊断
