@@ -410,67 +410,34 @@ impl Panel {
             self.state.lock().unwrap().activity = "电视接收端已停止".into();
             return Ok(());
         }
-        self.connect(&settings)?;
         if path == "/api/connect" {
+            self.connect(&settings)?;
             self.state.lock().unwrap().activity = "电视 ADB 已连接，可安装或开始串流".into();
             return Ok(());
         }
-        if path == "/api/install" {
+
+        // Neither desktop-driven action should connect to ADB, install, or
+        // request TV authorization until all local prerequisites pass.
+        let starting = path == "/api/start";
+        if starting {
             anyhow::ensure!(
-                !self.streaming.load(Ordering::Relaxed),
-                "请先停止串流再更新电视接收端"
+                self.token.len() == 32 && self.token.bytes().all(|b| b.is_ascii_hexdigit()),
+                "PC 一键配置需要 32 位十六进制口令；请移除自定义 MI_STREAM_TOKEN/--token 后重新启动"
             );
-            anyhow::ensure!(self.apk.exists(), "缺少电视 APK，请运行 scripts/build.ps1");
-            let apk = self.apk.canonicalize()?;
-            let output = self.run_adb(
-                &[
-                    "-s".into(),
-                    serial(&settings),
-                    "install".into(),
-                    "-r".into(),
-                    apk.to_string_lossy().into_owned(),
-                ],
-                Duration::from_secs(120),
-            )?;
-            anyhow::ensure!(
-                output.contains("Success"),
-                "电视安装未成功：{}",
-                clean_output(&output)
-            );
+        }
+        self.require_idle()?;
+        anyhow::ensure!(self.apk.is_file(), "缺少电视 APK，请运行 scripts/build.ps1");
+        let apk = self.apk.canonicalize().context("无法读取电视 APK")?;
+
+        self.connect(&settings)?;
+        // A directly connected TV may have started during the ADB checks.
+        self.require_idle()?;
+        self.install_receiver(&settings, &apk)?;
+        if !starting {
             self.state.lock().unwrap().activity =
                 "电视接收端已安装 / 更新，点击开始串流即可".into();
             return Ok(());
         }
-        // Match the PC's bundled receiver on every start, including an older installed TV app.
-        anyhow::ensure!(
-            !self.streaming.load(Ordering::Relaxed),
-            "正在串流，请先停止后再开始新的会话"
-        );
-        {
-            anyhow::ensure!(
-                self.apk.exists(),
-                "电视尚未安装接收端，且 PC 缺少 APK，请运行构建脚本"
-            );
-            let output = self.run_adb(
-                &[
-                    "-s".into(),
-                    serial(&settings),
-                    "install".into(),
-                    "-r".into(),
-                    self.apk.canonicalize()?.to_string_lossy().into_owned(),
-                ],
-                Duration::from_secs(120),
-            )?;
-            anyhow::ensure!(
-                output.contains("Success"),
-                "电视安装未成功：{}",
-                clean_output(&output)
-            );
-        }
-        anyhow::ensure!(
-            self.token.len() == 32 && self.token.bytes().all(|b| b.is_ascii_hexdigit()),
-            "PC 一键配置需要 32 位十六进制口令；请移除自定义 MI_STREAM_TOKEN/--token 后重新启动"
-        );
         let device_serial = serial(&settings);
         let args = vec![
             "am".into(),
@@ -525,6 +492,33 @@ impl Panel {
         self.state.lock().unwrap().activity = "已向电视发送配置并启动，请查看电视画面".into();
         Ok(())
     }
+    fn require_idle(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.streaming.load(Ordering::Relaxed),
+            "请先停止串流再安装或启动电视接收端"
+        );
+        Ok(())
+    }
+
+    fn install_receiver(&self, settings: &Settings, apk: &std::path::Path) -> Result<()> {
+        let result = self.run_adb(
+            &[
+                "-s".into(),
+                serial(settings),
+                "install".into(),
+                "-r".into(),
+                apk.to_string_lossy().into_owned(),
+            ],
+            Duration::from_secs(120),
+        );
+        match result {
+            Ok(output) if output.lines().any(|line| line.trim() == "Success") => Ok(()),
+            Ok(output) => Err(receiver_install_error(&output)
+                .unwrap_or_else(|| anyhow::anyhow!("电视安装未成功：{}", clean_output(&output)))),
+            Err(error) => Err(receiver_install_error(&error.to_string()).unwrap_or(error)),
+        }
+    }
+
     fn connect(&self, s: &Settings) -> Result<()> {
         self.run_adb(&["connect".into(), serial(s)], Duration::from_secs(15))?;
         let state = self.run_adb(
@@ -602,6 +596,20 @@ impl Panel {
         Ok(text)
     }
 }
+fn receiver_install_error(output: &str) -> Option<anyhow::Error> {
+    if output.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE") {
+        return Some(anyhow::anyhow!(
+            "电视拒绝覆盖安装：应用签名不兼容。未卸载原应用，也未清除其配置；请使用与电视已装版本签名兼容的 APK"
+        ));
+    }
+    if output.contains("INSTALL_FAILED_VERSION_DOWNGRADE") {
+        return Some(anyhow::anyhow!(
+            "电视拒绝覆盖安装：此 APK 版本低于电视已装版本。未强制降级；请使用同版或更新的兼容 APK"
+        ));
+    }
+    None
+}
+
 fn serial(s: &Settings) -> String {
     format!("{}:5555", s.tv_ip)
 }
@@ -670,5 +678,164 @@ mod tests {
         }
         settings.stats_corner = "center;reboot".into();
         assert!(settings.validate(47990).is_err());
+    }
+
+    #[cfg(unix)]
+    mod adb_preflight {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        struct Fixture(PathBuf);
+        impl Fixture {
+            fn new() -> Self {
+                let dir = std::env::temp_dir()
+                    .join(format!("mi-adb-test-{:016x}", random_u64().unwrap()));
+                fs::create_dir(&dir).unwrap();
+                Self(dir)
+            }
+
+            fn panel(&self, token: &str, apk_present: bool) -> Panel {
+                let adb = self.0.join("adb");
+                fs::write(
+                    &adb,
+                    r#"#!/bin/sh
+if [ "$1" = connect ]; then
+    printf '%s\n' connect >> "$0.calls"
+    printf '%s\n' connected
+    exit 0
+fi
+case "$3" in
+    get-state) printf '%s\n' get-state >> "$0.calls"; printf '%s\n' device ;;
+    install)
+        printf 'install %s\n' "$4" >> "$0.calls"
+        if [ -f "$0.error" ]; then
+            cat "$0.error" >&2
+            exit 1
+        fi
+        printf '%s\n' Success ;;
+    shell)
+        case "$4" in
+            'getprop ro.product.model') printf '%s\n' model >> "$0.calls"; printf '%s\n' Fixture ;;
+            'getprop ro.build.version.sdk') printf '%s\n' api >> "$0.calls"; printf '%s\n' 29 ;;
+            "'am' 'start'"*) printf '%s\n' launch >> "$0.calls"; printf '%s\n' Started ;;
+            *) exit 2 ;;
+        esac ;;
+    *) printf '%s\n' unexpected >> "$0.calls"; exit 2 ;;
+esac
+"#,
+                )
+                .unwrap();
+                fs::set_permissions(&adb, fs::Permissions::from_mode(0o700)).unwrap();
+                let apk = self.0.join("receiver.apk");
+                if apk_present {
+                    fs::write(&apk, b"fixture only").unwrap();
+                }
+                Panel {
+                    state: Mutex::new(State {
+                        settings: serde_json::from_value(json!({
+                            "tv_ip":"192.0.2.10","pc_ip":"192.0.2.11","port":47990,
+                            "width":2560,"height":1440,"fps":60,"bitrate_mbps":30,"audio":false
+                        }))
+                        .unwrap(),
+                        device: None,
+                        busy: false,
+                        activity: String::new(),
+                        error: None,
+                    }),
+                    token: Arc::new(token.into()),
+                    api_token: String::new(),
+                    state_dir: self.0.clone(),
+                    adb,
+                    apk,
+                    streaming: Arc::new(AtomicBool::new(false)),
+                    shutdown: Arc::new(AtomicBool::new(false)),
+                    port: 47989,
+                    control_port: 47990,
+                }
+            }
+
+            fn calls(&self) -> Vec<String> {
+                fs::read_to_string(self.0.join("adb.calls"))
+                    .unwrap_or_default()
+                    .lines()
+                    .map(str::to_owned)
+                    .collect()
+            }
+        }
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        const VALID: &str = "0123456789abcdef0123456789ABCDEF";
+
+        #[test]
+        fn invalid_start_token_never_touches_adb_but_explicit_install_does() {
+            let fixture = Fixture::new();
+            let panel = fixture.panel("manual-test-token-okay", true);
+            let error = panel
+                .action("/api/start", json!({}))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("32 位十六进制"));
+            assert!(!error.contains("manual-test-token-okay"));
+            assert!(fixture.calls().is_empty());
+            panel.action("/api/install", json!({})).unwrap();
+            assert_eq!(
+                fixture.calls(),
+                ["connect", "get-state", "model", "api", "install -r"]
+            );
+        }
+
+        #[test]
+        fn missing_apk_leaves_adb_untouched_for_both_actions() {
+            let fixture = Fixture::new();
+            let panel = fixture.panel(VALID, false);
+            for path in ["/api/start", "/api/install"] {
+                let error = panel.action(path, json!({})).unwrap_err().to_string();
+                assert!(error.contains("缺少电视 APK"));
+            }
+            assert!(fixture.calls().is_empty());
+        }
+
+        #[test]
+        fn normal_start_installs_then_launches() {
+            let fixture = Fixture::new();
+            let panel = fixture.panel(VALID, true);
+            panel.action("/api/start", json!({})).unwrap();
+            assert_eq!(
+                fixture.calls(),
+                [
+                    "connect",
+                    "get-state",
+                    "model",
+                    "api",
+                    "install -r",
+                    "launch"
+                ]
+            );
+        }
+
+        #[test]
+        fn incompatible_install_never_launches_or_tries_a_destructive_fallback() {
+            for (code, message) in [
+                ("INSTALL_FAILED_UPDATE_INCOMPATIBLE", "签名不兼容"),
+                ("INSTALL_FAILED_VERSION_DOWNGRADE", "未强制降级"),
+            ] {
+                let fixture = Fixture::new();
+                let panel = fixture.panel(VALID, true);
+                fs::write(fixture.0.join("adb.error"), code).unwrap();
+                let error = panel
+                    .action("/api/start", json!({}))
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains(message), "{error}");
+                assert_eq!(
+                    fixture.calls(),
+                    ["connect", "get-state", "model", "api", "install -r"]
+                );
+            }
+        }
     }
 }
