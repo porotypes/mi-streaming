@@ -281,22 +281,71 @@ void run(Driver& driver, const fs::path& input, const fs::path& out, const std::
     if (!trace || !bitstream) throw std::runtime_error("Cannot finish writing trace/bitstream");
 }
 
-int main(int argc, char** argv) try {
+// Integer-only fixture: stable across compilers and OSes; never captures a screen.
+void make_fixture(const fs::path& path) {
+    if (fs::exists(path)) throw std::runtime_error("Fixture output already exists");
+    std::ofstream output(path, std::ios::binary);
+    if (!output) throw std::runtime_error("Cannot create NV12 fixture");
+    std::vector<uint8_t> pixels(Bytes);
+    for (uint32_t n = 0; n < Count; ++n) {
+        uint32_t noise = 0x8df93127u ^ (n * 0x9e3779b9u);
+        for (uint32_t y = 0; y < Height; ++y) {
+            for (uint32_t x = 0; x < Width; ++x) {
+                // Text-like bars, high-detail panning tiles, and moving texture.
+                const auto sx = x + 13 * n, sy = y + 5 * n;
+                uint32_t value = 24 + ((sx ^ sy) & 31) + 120 * (((sx / 28) ^ (sy / 21)) & 1);
+                if (y < 170) value = 38 + 145 * (((x / 5) ^ (y / 7)) & 1) * (x / 55 % 3 != 2);
+                if (x >= 440 && x < 1840 && y >= 300 && y < 1120) {
+                    noise ^= noise << 13;
+                    noise ^= noise >> 17;
+                    noise ^= noise << 5;
+                    value = (value * 3 + (noise & 255)) / 4;
+                }
+                pixels[y * Width + x] = static_cast<uint8_t>(value);
+            }
+        }
+        for (uint32_t y = 0; y < Height / 2; ++y) {
+            for (uint32_t x = 0; x < Width; x += 2) {
+                const size_t k = Width * Height + y * Width + x;
+                pixels[k] = static_cast<uint8_t>(96 + ((x / 12 + n * 3) & 63));
+                pixels[k + 1] = static_cast<uint8_t>(96 + ((y / 6 + n * 5) & 63));
+            }
+        }
+        output.write(reinterpret_cast<const char*>(pixels.data()), pixels.size());
+        if (!output) throw std::runtime_error("Cannot write NV12 fixture");
+    }
+    output.close();
+    if (!output) throw std::runtime_error("Cannot finish NV12 fixture");
+}
+
+void verify_hardware(Driver& driver) {
+    Session probe(driver);
+    if (!probe.capability(NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE))
+        throw std::runtime_error("GPU does not advertise HEVC dynamic bitrate changes");
+    // Capability query only; no layered bitstream is produced.
+    std::cout << "hevc_temporal_svc=" << probe.capability(NV_ENC_CAPS_SUPPORT_TEMPORAL_SVC)
+              << " max_temporal_layers=" << probe.capability(NV_ENC_CAPS_NUM_MAX_TEMPORAL_LAYERS) << '\n';
+}
+
+template <typename Char> int probe_main(int argc, Char** argv) try {
+    if (argc == 3 && fs::path(argv[1]) == "--make-fixture") {
+        make_fixture(argv[2]);
+        return 0;
+    }
+    if (argc == 2 && fs::path(argv[1]) == "--check-driver") {
+        Driver driver(0);
+        verify_hardware(driver);
+        return 0;
+    }
     if (argc != 3 && argc != 4) {
-        std::cerr << "usage: probe input-1440p60-240frames.nv12 new-output-directory [cuda-device-ordinal]\n";
+        std::cerr << "usage: probe input-1440p60-240frames.nv12 new-output-directory [cuda-device-ordinal]\n"
+                     "       probe --make-fixture output.nv12 | --check-driver\n";
         return 2;
     }
     if (fs::file_size(argv[1]) != Count * Bytes)
         throw std::runtime_error("Input must contain exactly 240 raw 2560x1440 NV12 frames");
-    Driver driver(argc == 4 ? std::stoi(argv[3]) : 0);
-    {
-        Session probe(driver);
-        if (!probe.capability(NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE))
-            throw std::runtime_error("GPU does not advertise HEVC dynamic bitrate changes");
-        // Capability probe only; no layered bitstream is produced.
-        std::cout << "hevc_temporal_svc=" << probe.capability(NV_ENC_CAPS_SUPPORT_TEMPORAL_SVC)
-                  << " max_temporal_layers=" << probe.capability(NV_ENC_CAPS_NUM_MAX_TEMPORAL_LAYERS) << '\n';
-    }
+    Driver driver(argc == 4 ? std::stoi(fs::path(argv[3]).string()) : 0);
+    verify_hardware(driver);
     if (!fs::create_directory(argv[2])) throw std::runtime_error("Output directory already exists");
     for (const auto* arm : {"steady", "rate-only", "forced"})
         run(driver, argv[1], argv[2], arm);
@@ -305,3 +354,9 @@ int main(int argc, char** argv) try {
     std::cerr << e.what() << '\n';
     return 1;
 }
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t** argv) { return probe_main(argc, argv); }
+#else
+int main(int argc, char** argv) { return probe_main(argc, argv); }
+#endif

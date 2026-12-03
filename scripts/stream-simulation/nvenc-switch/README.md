@@ -78,3 +78,24 @@ libx265 pictures per arm against the same NV12 fixture; it accepted an
 explicit IDR at 107 and correctly rejected a CRA there. These are
 control-flow and analyzer checks only. Windows compilation and actual
 NVENC encoding have not been run.
+
+## Portable Windows test kit
+
+When the Windows workflow succeeds, download its
+`mi-streaming-nvenc-win64-probe` artifact, extract the whole folder,
+and run `run-test.cmd` on the NVIDIA PC. This is an unsigned test utility
+built from the commit recorded in `build.txt`, not an app update.
+No SDK, Python, FFmpeg, or admin access is needed on the test PC.
+Use a writable local folder and allow 2 GiB free on the temporary drive.
+The probe checks the installed NVIDIA driver, generates only synthetic
+frames, and leaves one local `nvenc-result-*.zip`. It does not capture the
+desktop, configure the app or TV, or upload data. The ZIP includes
+encoded synthetic pictures, frame traces, GPU/driver information,
+probe output, fixture hash, and build provenance. It does not contain
+the raw reference fixture.
+
+For QA on a separate computer, build the same commit, regenerate with
+`nvenc-switch --make-fixture fixture.nv12`, and compare its SHA-256 with
+`fixture-sha256.txt` from the ZIP before running `analyze.py`. If the
+hash differs, do not report PSNR. The default kit pattern emphasizes
+moving detail to exercise rate control; it does not represent every game.
