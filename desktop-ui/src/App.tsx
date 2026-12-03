@@ -45,6 +45,7 @@ export default function App() {
   const [pollError, setPollError] = useState<string | null>(null)
   const [initialLoading, setInitialLoading] = useState(true)
   const [view, setView] = useState<View>('overview')
+  const [addressToFocus, setAddressToFocus] = useState<'tv-ip' | 'pc-ip' | null>(null)
   const [dark, setDark] = useState(savedTheme)
   const dirtyRef = useRef(false)
   const mounted = useRef(true)
@@ -98,9 +99,17 @@ export default function App() {
     return () => { cancelled = true; mounted.current = false; clearTimeout(timer) }
   }, [token, applyStatus])
 
+  useEffect(() => {
+    if (view !== 'settings' || !addressToFocus) return
+    document.getElementById(addressToFocus)?.focus()
+    setAddressToFocus(null)
+  }, [view, addressToFocus])
+
   const dirty = !!status && JSON.stringify(normalizeSettings(form)) !== JSON.stringify(normalizeSettings(status.settings))
-  const valid = validIPv4(form.tv_ip) && validIPv4(form.pc_ip)
-    && Number.isInteger(form.port) && form.port >= 1024 && form.port <= 65535
+  const tvValid = validIPv4(form.tv_ip)
+  const pcValid = validIPv4(form.pc_ip)
+  const portValid = Number.isInteger(form.port) && form.port >= 1024 && form.port <= 65535
+  const valid = tvValid && pcValid && portValid
   const busy = !!status?.busy || action !== null
   const unavailable = !token || !status || !!pollError || initialLoading
   const adbReady = !!status?.adb_available
@@ -114,6 +123,21 @@ export default function App() {
   const encoderName = status?.encoder || (initialLoading ? '正在检测' : '自动检测')
   const statusText = streaming ? '串流中' : busy ? '正在处理' : authorized ? '已连接' : unauthorized ? '等待授权' : '未连接'
   const error = pollError || (notice?.kind === 'error' ? notice.text : null) || status?.error || status?.encoder_error
+
+  function openAddress(id: 'tv-ip' | 'pc-ip') {
+    setView('settings')
+    setAddressToFocus(id)
+  }
+  const blockers: { text: string; label?: string; resolve?: () => void }[] = []
+  if (!initialLoading && unavailable) {
+    blockers.push({ text: '电脑端服务未连接。请确认 Mi Stream 正在运行，必要时重新打开。', label: '查看连接诊断', resolve: () => setView('diagnostics') })
+  } else if (!initialLoading && status) {
+    if (!tvValid) blockers.push({ text: '请填写电视的局域网 IPv4 地址。可在电视的网络设置中查看。', label: '填写电视地址', resolve: () => openAddress('tv-ip') })
+    if (!pcValid) blockers.push({ text: '请填写与电视同一局域网的电脑 IPv4 地址。', label: '填写电脑地址', resolve: () => openAddress('pc-ip') })
+    if (!portValid) blockers.push({ text: '串流端口无效。请用 --port 1024–65535 范围内的端口重新启动电脑端。' })
+    if (!adbReady || !apkReady) blockers.push({ text: `缺少${!adbReady && !apkReady ? ' ADB 工具和电视端安装包' : !adbReady ? ' ADB 工具' : '电视端安装包'}。请完整解压发布包后重新打开。`, label: '查看安装组件', resolve: () => setView('diagnostics') })
+    if (status.encoder_error) blockers.push({ text: '硬件编码器未就绪。请在诊断中查看具体错误。', label: '查看编码器诊断', resolve: () => setView('diagnostics') })
+  }
 
   function change<K extends keyof Settings>(key: K, value: Settings[K]) {
     dirtyRef.current = true
@@ -181,17 +205,22 @@ export default function App() {
           {notice && !error && <Button variant="ghost" size="icon-sm" onClick={() => setNotice(null)} aria-label="关闭提示"><X /></Button>}
         </div>}
         {unauthorized && <div className="notice" role="status"><ShieldCheck size={19} /><span>请在电视上允许本电脑的调试连接，然后点击「检测连接」。</span></div>}
-        {status && (!adbReady || !apkReady) && <div className="notice" role="alert"><XCircle size={19} /><span>{!adbReady && '缺少 ADB 工具。'}{!apkReady && '缺少电视端安装包。'}请完整解压发布包后重新打开。</span></div>}
+        {view !== 'overview' && status && (!adbReady || !apkReady) && <div className="notice" role="alert"><XCircle size={19} /><span>{!adbReady && '缺少 ADB 工具。'}{!apkReady && '缺少电视端安装包。'}请完整解压发布包后重新打开。</span></div>}
 
         {view === 'overview' && <>
           <Card className={cn('session-card', streaming && 'is-streaming')}><CardContent className="session-content">
             <div className="session-summary"><div className="session-icon"><Tv size={30} strokeWidth={1.5} /></div><div><div className="session-title"><h2>{deviceName}</h2><Badge variant="outline">{streaming && <Activity size={13} />}{statusText}</Badge></div><span className="device-address">{display.tv_ip || '尚未设置电视地址'}</span></div></div>
             <div className="session-actions">{streaming
               ? <Button size="lg" disabled={busy || unavailable} onClick={() => void perform('stop')}>{action === 'stop' ? <LoaderCircle className="animate-spin" /> : <Square />}停止串流</Button>
-              : !valid && !initialLoading ? <Button size="lg" onClick={() => setView('settings')}>设置电视<ArrowRight /></Button>
-              : <Button size="lg" disabled={busy || unavailable || !adbReady || !apkReady || !valid || !!status?.encoder_error} onClick={() => void perform('start')}>{action === 'start' ? <LoaderCircle className="animate-spin" /> : <Play />}{action === 'start' ? '正在启动' : dirty ? '保存并开始串流' : '开始串流'}</Button>}
+              : <Button size="lg" aria-describedby={blockers.length ? 'readiness-title' : undefined} disabled={busy || unavailable || blockers.length > 0} onClick={() => void perform('start')}>{action === 'start' ? <LoaderCircle className="animate-spin" /> : <Play />}{action === 'start' ? '正在启动' : dirty ? '保存并开始串流' : '开始串流'}</Button>}
             </div>
           </CardContent></Card>
+          {!streaming && blockers.length > 0 && <Card className="readiness-card">
+            <CardHeader><CardTitle><h2 id="readiness-title">开始前还需要完成</h2></CardTitle></CardHeader>
+            <CardContent><ul className="readiness-list">
+              {blockers.map(item => <li key={item.text}><span>{item.text}</span>{item.resolve && <Button variant="outline" size="sm" onClick={item.resolve} disabled={busy}>{item.label}<ArrowRight /></Button>}</li>)}
+            </ul></CardContent>
+          </Card>}
           <section className="preset-section" aria-label="串流目标预设">
             <div className="section-heading"><h2>串流预设</h2><Button variant="ghost" size="sm" onClick={() => setView('settings')}>调整<ChevronRight /></Button></div>
             <div className="metric-grid"><Metric label="目标分辨率" value={display.height === 1440 ? '2K' : '1080p'} /><Metric label="目标帧率" value={String(display.fps)} unit="FPS" /><Metric label="目标码率" value={String(display.bitrate_mbps)} unit="Mbps" /><Metric label="视频编码" value="HEVC" /></div>
@@ -207,8 +236,8 @@ export default function App() {
         {view === 'settings' && <>
           <div className="settings-grid">
             <Card><CardHeader><CardTitle><h2>电视与网络</h2></CardTitle></CardHeader><CardContent className="fields">
-              <div className="field"><Label htmlFor="tv-ip">电视 IP 地址</Label><Input id="tv-ip" value={form.tv_ip} onChange={e => change('tv_ip', e.target.value)} placeholder="192.168.31.184" spellCheck={false} autoComplete="off" inputMode="decimal" aria-invalid={form.tv_ip !== '' && !validIPv4(form.tv_ip)} disabled={busy || streaming} /></div>
-              <div className="field"><Label htmlFor="pc-ip">电脑局域网 IP</Label><Input id="pc-ip" value={form.pc_ip} onChange={e => change('pc_ip', e.target.value)} placeholder="192.168.31.241" spellCheck={false} autoComplete="off" inputMode="decimal" aria-invalid={form.pc_ip !== '' && !validIPv4(form.pc_ip)} disabled={busy || streaming} /></div>
+              <div className="field"><Label htmlFor="tv-ip">电视 IP 地址</Label><Input id="tv-ip" value={form.tv_ip} onChange={e => change('tv_ip', e.target.value)} placeholder="192.168.31.184" spellCheck={false} autoComplete="off" inputMode="decimal" aria-invalid={form.tv_ip.trim() !== '' && !tvValid} aria-describedby={!tvValid ? 'tv-ip-help' : undefined} disabled={busy || streaming} />{!tvValid && <span id="tv-ip-help" className="setting-description">请输入四段 IPv4 地址，例如 192.168.1.20。</span>}</div>
+              <div className="field"><Label htmlFor="pc-ip">电脑局域网 IP</Label><Input id="pc-ip" value={form.pc_ip} onChange={e => change('pc_ip', e.target.value)} placeholder="192.168.31.241" spellCheck={false} autoComplete="off" inputMode="decimal" aria-invalid={form.pc_ip.trim() !== '' && !pcValid} aria-describedby={!pcValid ? 'pc-ip-help' : undefined} disabled={busy || streaming} />{!pcValid && <span id="pc-ip-help" className="setting-description">请输入本机与电视同一局域网的 IPv4 地址。</span>}</div>
               <div className="field"><Label htmlFor="port">串流端口</Label><Input id="port" value={form.port} readOnly title="通过电脑端启动参数 --port 修改" /></div>
             </CardContent></Card>
             <Card><CardHeader><CardTitle><h2>画质与声音</h2></CardTitle></CardHeader><CardContent className="fields">
