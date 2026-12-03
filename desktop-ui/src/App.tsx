@@ -9,7 +9,7 @@ import {
   Badge, Button, Card, CardContent, CardHeader, CardTitle, Input, Label,
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue, Switch,
 } from './components/ui'
-import { defaultSettings, normalizeSettings, readToken, requestStatus, validIPv4, type Settings, type Status } from './api'
+import { defaultSettings, editSettings, normalizeSettings, parseAdbPort, readToken, requestStatus, validIPv4, type Settings, type SettingsForm, type Status } from './api'
 import { cn } from './lib/utils'
 import { Titlebar } from './components/titlebar'
 
@@ -39,7 +39,7 @@ function savedTheme() {
 export default function App() {
   const [token] = useState(readToken)
   const [status, setStatus] = useState<Status | null>(null)
-  const [form, setForm] = useState<Settings>(defaultSettings)
+  const [form, setForm] = useState<SettingsForm>(() => editSettings(defaultSettings))
   const [action, setAction] = useState<Action | null>(null)
   const [notice, setNotice] = useState<Notice | null>(null)
   const [pollError, setPollError] = useState<string | null>(null)
@@ -66,7 +66,7 @@ export default function App() {
     if (!mounted.current) return
     setStatus(next)
     setPollError(null)
-    if (!dirtyRef.current) setForm(normalizeSettings(next.settings))
+    if (!dirtyRef.current) setForm(editSettings(next.settings))
     setInitialLoading(false)
   }, [])
 
@@ -98,8 +98,10 @@ export default function App() {
     return () => { cancelled = true; mounted.current = false; clearTimeout(timer) }
   }, [token, applyStatus])
 
-  const dirty = !!status && JSON.stringify(normalizeSettings(form)) !== JSON.stringify(normalizeSettings(status.settings))
-  const valid = validIPv4(form.tv_ip) && validIPv4(form.pc_ip)
+  const adbPort = parseAdbPort(form.adb_port)
+  const parsedForm: Settings = { ...form, adb_port: adbPort }
+  const dirty = !!status && JSON.stringify(normalizeSettings(parsedForm)) !== JSON.stringify(normalizeSettings(status.settings))
+  const valid = !!adbPort && validIPv4(form.tv_ip) && validIPv4(form.pc_ip)
     && Number.isInteger(form.port) && form.port >= 1024 && form.port <= 65535
   const busy = !!status?.busy || action !== null
   const unavailable = !token || !status || !!pollError || initialLoading
@@ -115,7 +117,7 @@ export default function App() {
   const statusText = streaming ? '串流中' : busy ? '正在处理' : authorized ? '已连接' : unauthorized ? '等待授权' : '未连接'
   const error = pollError || (notice?.kind === 'error' ? notice.text : null) || status?.error || status?.encoder_error
 
-  function change<K extends keyof Settings>(key: K, value: Settings[K]) {
+  function change<K extends keyof SettingsForm>(key: K, value: SettingsForm[K]) {
     dirtyRef.current = true
     setForm(previous => ({ ...previous, [key]: value }))
     setNotice(null)
@@ -123,7 +125,7 @@ export default function App() {
   async function perform(nextAction: Action) {
     if (actionRef.current || busy || unavailable) return
     if (!valid && nextAction !== 'stop') {
-      setNotice({ kind: 'error', text: '请填写有效的电脑和电视 IPv4 地址。' })
+      setNotice({ kind: 'error', text: '请检查电脑、电视 IPv4 地址和电视 ADB 连接端口。' })
       setView('settings')
       return
     }
@@ -133,7 +135,7 @@ export default function App() {
     setNotice(null)
     try {
       if ((dirty || nextAction === 'settings') && nextAction !== 'stop') {
-        const settings = { ...form, tv_ip: form.tv_ip.trim(), pc_ip: form.pc_ip.trim() }
+        const settings = { ...parsedForm, tv_ip: form.tv_ip.trim(), pc_ip: form.pc_ip.trim() }
         const saved = await requestStatus(token, '/api/settings', settings)
         dirtyRef.current = false
         ++sequence.current
@@ -209,6 +211,11 @@ export default function App() {
             <Card><CardHeader><CardTitle><h2>电视与网络</h2></CardTitle></CardHeader><CardContent className="fields">
               <div className="field"><Label htmlFor="tv-ip">电视 IP 地址</Label><Input id="tv-ip" value={form.tv_ip} onChange={e => change('tv_ip', e.target.value)} placeholder="192.168.31.184" spellCheck={false} autoComplete="off" inputMode="decimal" aria-invalid={form.tv_ip !== '' && !validIPv4(form.tv_ip)} disabled={busy || streaming} /></div>
               <div className="field"><Label htmlFor="pc-ip">电脑局域网 IP</Label><Input id="pc-ip" value={form.pc_ip} onChange={e => change('pc_ip', e.target.value)} placeholder="192.168.31.241" spellCheck={false} autoComplete="off" inputMode="decimal" aria-invalid={form.pc_ip !== '' && !validIPv4(form.pc_ip)} disabled={busy || streaming} /></div>
+              <div className="field">
+                <Label htmlFor="adb-port">电视 ADB 连接端口</Label>
+                <Input id="adb-port" value={form.adb_port} onChange={e => change('adb_port', e.target.value)} placeholder="5555" inputMode="numeric" autoComplete="off" aria-invalid={!adbPort} aria-describedby="adb-port-help" disabled={busy || streaming} />
+                <span id="adb-port-help" className="setting-description">{adbPort ? '留空使用 5555。无线调试填写电视页面「IP 地址和端口」的端口，不是配对端口。' : '请输入 1–65535 的整数，或留空使用 5555。'}</span>
+              </div>
               <div className="field"><Label htmlFor="port">串流端口</Label><Input id="port" value={form.port} readOnly title="通过电脑端启动参数 --port 修改" /></div>
             </CardContent></Card>
             <Card><CardHeader><CardTitle><h2>画质与声音</h2></CardTitle></CardHeader><CardContent className="fields">

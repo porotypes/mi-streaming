@@ -22,6 +22,8 @@ include!(concat!(env!("OUT_DIR"), "/ui_assets.rs"));
 #[derive(Clone, Serialize, Deserialize)]
 struct Settings {
     tv_ip: String,
+    #[serde(default = "default_adb_port")]
+    adb_port: u16,
     pc_ip: String,
     port: u16,
     width: u32,
@@ -40,8 +42,12 @@ fn default_stats_corner() -> String {
 fn default_stats_visible() -> bool {
     true
 }
+fn default_adb_port() -> u16 {
+    5555
+}
 impl Settings {
     fn validate(&self, port: u16) -> Result<()> {
+        anyhow::ensure!(self.adb_port != 0, "电视 ADB 连接端口必须为 1–65535");
         for address in [&self.tv_ip, &self.pc_ip] {
             let ip: Ipv4Addr = address.parse().context("请输入有效的 IPv4 地址")?;
             anyhow::ensure!(
@@ -114,6 +120,7 @@ pub fn spawn(
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_else(|| Settings {
             tv_ip: String::new(),
+            adb_port: default_adb_port(),
             pc_ip: local_address("192.168.1.1"),
             port: cli.port,
             width: 2560,
@@ -127,6 +134,7 @@ pub fn spawn(
     settings.port = cli.port;
     if settings.validate(cli.port).is_err() {
         settings.tv_ip = String::new();
+        settings.adb_port = default_adb_port();
         settings.pc_ip = local_address("192.168.1.1");
         settings.width = 2560;
         settings.height = 1440;
@@ -388,7 +396,7 @@ impl Panel {
                 serde_json::to_vec_pretty(&settings)?,
             )?;
             let mut state = self.state.lock().unwrap();
-            if state.settings.tv_ip != settings.tv_ip {
+            if serial(&state.settings) != serial(&settings) {
                 state.device = None;
             }
             state.settings = settings;
@@ -526,9 +534,10 @@ impl Panel {
         Ok(())
     }
     fn connect(&self, s: &Settings) -> Result<()> {
-        self.run_adb(&["connect".into(), serial(s)], Duration::from_secs(15))?;
+        let target = serial(s);
+        self.run_adb(&["connect".into(), target.clone()], Duration::from_secs(15))?;
         let state = self.run_adb(
-            &["-s".into(), serial(s), "get-state".into()],
+            &["-s".into(), target.clone(), "get-state".into()],
             Duration::from_secs(5),
         );
         if !state.as_ref().is_ok_and(|s| s.trim() == "device") {
@@ -538,7 +547,7 @@ impl Panel {
                 api: String::new(),
             });
             bail!(
-                "电视未授权或离线。请确认电视 IP、开启 ADB 调试，并在电视上允许本电脑的调试授权；随后重试连接"
+                "电视 {target} 未授权或离线。请确认电视 IP 和 ADB 连接端口、开启调试并授权这台电脑。无线调试需先完成配对，连接端口不是配对端口。"
             );
         }
         let model = self.run_adb(
@@ -603,7 +612,7 @@ impl Panel {
     }
 }
 fn serial(s: &Settings) -> String {
-    format!("{}:5555", s.tv_ip)
+    format!("{}:{}", s.tv_ip, s.adb_port)
 }
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
@@ -627,9 +636,34 @@ fn respond_json(request: Request, status: u16, value: Value) {
 mod tests {
     use super::*;
     #[test]
+    fn adb_connection_port_is_independent_of_stream_control_port() {
+        let old = json!({"tv_ip":"192.168.1.2","pc_ip":"192.168.1.3","port":47990,
+            "width":2560,"height":1440,"fps":60,"bitrate_mbps":30,"audio":true});
+        let mut settings: Settings = serde_json::from_value(old).unwrap();
+        assert!(settings.validate(47990).is_ok());
+        assert_eq!(serial(&settings), "192.168.1.2:5555");
+        settings.adb_port = 37127;
+        assert!(settings.validate(47990).is_ok());
+        assert_eq!(serial(&settings), "192.168.1.2:37127");
+        assert_eq!(settings.port, 47990);
+        let mut value = serde_json::to_value(settings).unwrap();
+        for invalid in [json!(-1), json!(65536), json!("5555"), json!(null)] {
+            value["adb_port"] = invalid;
+            assert!(serde_json::from_value::<Settings>(value.clone()).is_err());
+        }
+        value["adb_port"] = json!(0);
+        assert!(
+            serde_json::from_value::<Settings>(value)
+                .unwrap()
+                .validate(47990)
+                .is_err()
+        );
+    }
+    #[test]
     fn rejects_shell_or_uri_ip_and_bad_profiles() {
         let mut s = Settings {
             tv_ip: "192.168.31.184".into(),
+            adb_port: default_adb_port(),
             pc_ip: "192.168.31.241".into(),
             port: 47990,
             width: 2560,

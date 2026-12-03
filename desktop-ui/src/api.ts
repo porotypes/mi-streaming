@@ -1,5 +1,6 @@
 export interface Settings {
   tv_ip: string
+  adb_port: number
   pc_ip: string
   port: number
   width: number
@@ -26,7 +27,7 @@ export interface Status {
 }
 
 export const defaultSettings: Settings = {
-  tv_ip: '', pc_ip: '', port: 47990,
+  tv_ip: '', pc_ip: '', port: 47990, adb_port: 5555,
   width: 2560, height: 1440, fps: 60, bitrate_mbps: 30, audio: true,
   statsVisible: true, statsCorner: 'top-left',
 }
@@ -69,11 +70,25 @@ export function validIPv4(value: string) {
 
 export function normalizeSettings(settings: Settings): Settings {
   return {
-    tv_ip: settings.tv_ip, pc_ip: settings.pc_ip, port: settings.port,
+    tv_ip: settings.tv_ip, pc_ip: settings.pc_ip, port: settings.port, adb_port: settings.adb_port ?? 5555,
     width: settings.width, height: settings.height, fps: settings.fps,
     bitrate_mbps: settings.bitrate_mbps, audio: settings.audio,
     statsVisible: settings.statsVisible ?? true,
     statsCorner: ['top-left', 'top-right', 'bottom-left', 'bottom-right'].includes(settings.statsCorner)
       ? settings.statsCorner : 'top-left',
   }
+}
+
+export type SettingsForm = Omit<Settings, 'adb_port'> & { adb_port: string }
+
+export function editSettings(settings: Settings): SettingsForm {
+  return { ...normalizeSettings(settings), adb_port: String(settings.adb_port ?? 5555) }
+}
+
+export function parseAdbPort(input: string): number {
+  const text = input.trim()
+  if (!text) return 5555
+  if (!/^\d{1,5}$/.test(text)) return 0
+  const port = Number(text)
+  return port >= 1 && port <= 65535 ? port : 0
 }
