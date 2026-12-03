@@ -29,6 +29,20 @@
 
 AMD 使用 `--encoder amf`。多显卡/显示器可传入 `--adapter N --monitor N`；适配器编号的含义以所选后端为准，先用 `doctor` 验证实际采集路径。RTX 4070 Ti 使用 NVIDIA HEVC NVENC。电视仍接收 HEVC Main 8-bit SDR，不要求 AV1 解码。
 
+## 保留 Windows 刷新率
+
+默认会尝试让 Windows 显示器刷新率匹配串流帧率。若 Windows 只是在试验阶段拒绝候选模式，主机会保留当前刷新率并继续尝试采集。实际应用、确认或历史恢复出错时，仍会报错，不会假装切换成功。
+
+如果需要对比刷新率对画面的影响，使用 `--display-refresh keep`，例如：
+
+```powershell
+.\MiStreaming.exe --display-refresh keep
+.\mi-stream-host.exe --encoder nvenc --display-refresh keep doctor
+.\scripts\start-host.ps1 -DisplayRefresh keep
+```
+
+这个参数不会改变电视请求的分辨率、帧率或码率，也不会为本次串流切换 Windows 刷新率。若上一次异常退出留有恢复记录，启动时仍会先尝试恢复之前的显示模式。对比时保持游戏场景、电视 1440p60、码率和网络不变，只切换本参数。
+
 ## 回归检查清单
 
 以下是复现检查，不表示所有硬件已经通过。已完成的实测及范围见 [validation.md](validation.md)。

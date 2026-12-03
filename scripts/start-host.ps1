@@ -4,7 +4,8 @@ param(
     [int]$Monitor = 0,
     [int]$Port = 47990,
     [ValidateSet('auto', 'amf', 'nvenc')][string]$Encoder = 'auto',
-    [switch]$Headless
+    [switch]$Headless,
+    [ValidateSet('match', 'keep')][string]$DisplayRefresh = 'match'
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
@@ -13,7 +14,7 @@ try {
     $exeName = if ($Headless) { 'mi-stream-host.exe' } else { 'mi-stream-desktop.exe' }
     $exe = Join-Path $root "artifacts/$exeName"
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Run scripts/build.ps1 first' }
-    $arguments = @('--adapter', $Adapter, '--monitor', $Monitor, '--port', $Port, '--encoder', $Encoder)
+    $arguments = @('--adapter', $Adapter, '--monitor', $Monitor, '--port', $Port, '--encoder', $Encoder, '--display-refresh', $DisplayRefresh.ToLowerInvariant())
     if ($Headless) {
         & $exe @arguments serve
         if ($LASTEXITCODE -ne 0) { throw 'Host exited with error' }

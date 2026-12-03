@@ -1,5 +1,7 @@
 //! Session-scoped display cadence. Never persist a new Windows display default.
 use crate::config::Cli;
+#[cfg(any(windows, test))]
+use crate::config::DisplayRefresh;
 use anyhow::Result;
 
 // EnumDisplaySettings reports integer Hz (59 commonly represents 59.94).
@@ -25,6 +27,23 @@ fn preferred_rate(current: u32, fps: u32, supported: impl IntoIterator<Item = u3
         .or_else(|| rates.into_iter().max())
 }
 
+// Neither keeping the rate nor a rejected optional candidate may publish a new
+// journal. A Win32 error other than an unsupported candidate propagates.
+#[cfg(any(windows, test))]
+fn approved_refresh<T>(
+    policy: DisplayRefresh,
+    candidate: impl FnOnce() -> Option<T>,
+    test: impl FnOnce(&T) -> Result<bool>,
+) -> Result<Option<T>> {
+    if policy == DisplayRefresh::Keep {
+        return Ok(None);
+    }
+    match candidate() {
+        Some(mode) if test(&mode)? => Ok(Some(mode)),
+        _ => Ok(None),
+    }
+}
+
 #[cfg(windows)]
 mod platform {
     use super::*;
@@ -42,9 +61,9 @@ mod platform {
             Graphics::{
                 Dxgi::{CreateDXGIFactory1, IDXGIFactory1},
                 Gdi::{
-                    CDS_TEST, CDS_TYPE, ChangeDisplaySettingsExW, DEVMODEW, DISP_CHANGE_SUCCESSFUL,
-                    DM_DISPLAYFREQUENCY, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_MODE,
-                    EnumDisplaySettingsW,
+                    CDS_TEST, CDS_TYPE, ChangeDisplaySettingsExW, DEVMODEW, DISP_CHANGE,
+                    DISP_CHANGE_BADMODE, DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY,
+                    ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_MODE, EnumDisplaySettingsW,
                 },
             },
             Storage::FileSystem::MoveFileW,
@@ -181,16 +200,13 @@ mod platform {
         Ok(String::from_utf16_lossy(&desc.DeviceName[..end]))
     }
 
-    fn set(device: &str, mode: &DEVMODEW) -> Result<()> {
+    fn test_mode(device: &str, mode: &DEVMODEW) -> DISP_CHANGE {
         let name = wide(device);
-        let test = unsafe {
-            ChangeDisplaySettingsExW(PCWSTR(name.as_ptr()), Some(mode), None, CDS_TEST, None)
-        };
-        ensure!(
-            test == DISP_CHANGE_SUCCESSFUL,
-            "Display rejected refresh mode (test code {})",
-            test.0
-        );
+        unsafe { ChangeDisplaySettingsExW(PCWSTR(name.as_ptr()), Some(mode), None, CDS_TEST, None) }
+    }
+
+    fn apply_mode(device: &str, mode: &DEVMODEW) -> Result<()> {
+        let name = wide(device);
         // No CDS_UPDATEREGISTRY: user's persistent default stays intact.
         let result = unsafe {
             ChangeDisplaySettingsExW(PCWSTR(name.as_ptr()), Some(mode), None, CDS_TYPE(0), None)
@@ -234,7 +250,13 @@ mod platform {
         let mut target = now;
         target.dmDisplayFrequency = old.hz;
         target.dmFields |= DM_DISPLAYFREQUENCY;
-        set(&journal.device, &target)?;
+        let test = test_mode(&journal.device, &target);
+        ensure!(
+            test == DISP_CHANGE_SUCCESSFUL,
+            "Display rejected the original refresh mode (test code {})",
+            test.0
+        );
+        apply_mode(&journal.device, &target)?;
         ensure!(
             Mode::of(&current(&journal.device)?) == old,
             "Display did not restore its original mode"
@@ -246,8 +268,11 @@ mod platform {
     /// Recover after a killed host on the next launch. Never touch an active host's
     /// display or overwrite a display mode the user changed after the crash.
     pub fn recover() -> Result<()> {
-        let path = journal_path()?;
-        let bytes = match fs::read(&path) {
+        recover_path(&journal_path()?)
+    }
+
+    fn recover_path(path: &Path) -> Result<()> {
+        let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error.into()),
@@ -258,7 +283,7 @@ mod platform {
             return Ok(());
         }
         restore(&journal)?;
-        fs::remove_file(&path).context("Remove display recovery record")
+        fs::remove_file(path).context("Remove display recovery record")
     }
 
     pub struct RefreshGuard {
@@ -274,38 +299,79 @@ mod platform {
             if cli.test_pattern {
                 return Ok(guard);
             }
-            recover()?;
+            recover_path(&guard.journal_path)?;
+            ensure!(
+                !guard.journal_path.try_exists()?,
+                "Another streaming host still owns the display recovery record"
+            );
             let device = device(cli)?;
             let original = current(&device)?;
             let before = Mode::of(&original);
-            let supported: Vec<_> = modes(&device)
-                .into_iter()
-                .filter(|mode| Mode::of(mode).same_format(before))
-                .map(|mode| mode.dmDisplayFrequency)
-                .collect();
-            eprintln!(
-                "Capture display {device}: {}x{} at {} Hz; matching rates for {fps} fps: {:?}",
-                before.width,
-                before.height,
-                before.hz,
-                supported
-                    .iter()
-                    .filter(|&&hz| aligned(hz, fps))
-                    .collect::<Vec<_>>()
-            );
-            let Some(hz) = preferred_rate(before.hz, fps, supported) else {
+            if cli.display_refresh == DisplayRefresh::Keep {
                 eprintln!(
-                    "No supported display refresh multiple of {fps} fps; keeping {} Hz",
+                    "Keeping capture display {device} at {} Hz; stream target remains {fps} fps",
                     before.hz
                 );
+            }
+            let Some(target) = approved_refresh(
+                cli.display_refresh,
+                || {
+                    let supported: Vec<_> = modes(&device)
+                        .into_iter()
+                        .filter(|mode| Mode::of(mode).same_format(before))
+                        .map(|mode| mode.dmDisplayFrequency)
+                        .collect();
+                    eprintln!(
+                        "Capture display {device}: {}x{} at {} Hz; matching rates for {fps} fps: {:?}",
+                        before.width,
+                        before.height,
+                        before.hz,
+                        supported
+                            .iter()
+                            .filter(|&&hz| aligned(hz, fps))
+                            .collect::<Vec<_>>()
+                    );
+                    let Some(hz) = preferred_rate(before.hz, fps, supported) else {
+                        eprintln!(
+                            "No supported display refresh multiple of {fps} fps; keeping {} Hz",
+                            before.hz
+                        );
+                        return None;
+                    };
+                    if hz == before.hz {
+                        return None;
+                    }
+                    let mut target = original;
+                    target.dmDisplayFrequency = hz;
+                    target.dmFields |= DM_DISPLAYFREQUENCY;
+                    Some(target)
+                },
+                |mode| {
+                    let test = test_mode(&device, mode);
+                    if test == DISP_CHANGE_SUCCESSFUL || test == DISP_CHANGE_BADMODE {
+                        ensure!(
+                            Mode::of(&current(&device)?) == before,
+                            "Capture display mode changed during refresh preflight"
+                        );
+                    }
+                    if test == DISP_CHANGE_BADMODE {
+                        eprintln!(
+                            "Windows rejected the optional refresh mode during CDS_TEST; keeping {} Hz",
+                            before.hz
+                        );
+                        return Ok(false);
+                    }
+                    ensure!(
+                        test == DISP_CHANGE_SUCCESSFUL,
+                        "Cannot test display refresh mode (code {})",
+                        test.0
+                    );
+                    Ok(true)
+                },
+            )?
+            else {
                 return Ok(guard);
             };
-            if hz == before.hz {
-                return Ok(guard);
-            }
-            let mut target = original;
-            target.dmDisplayFrequency = hz;
-            target.dmFields |= DM_DISPLAYFREQUENCY;
             let journal = Journal {
                 pid: std::process::id(),
                 device,
@@ -316,14 +382,14 @@ mod platform {
             // Install RAII before the mode switch: all subsequent error exits restore.
             guard.journal = Some(journal);
             let journal = guard.journal.as_ref().unwrap();
-            set(&journal.device, &target)?;
+            apply_mode(&journal.device, &target)?;
             ensure!(
                 Mode::of(&current(&journal.device)?) == journal.applied,
                 "Display refresh switch was not confirmed"
             );
             eprintln!(
                 "Matched {} refresh: {} -> {} Hz for {fps} fps (restored on stop)",
-                journal.device, before.hz, hz
+                journal.device, before.hz, journal.applied.hz
             );
             Ok(guard)
         }
@@ -492,5 +558,62 @@ mod tests {
         assert_eq!(preferred_rate(144, 60, [144, 165]), None);
         assert_eq!(preferred_rate(144, 30, [30, 60, 90, 120]), Some(120));
         assert_eq!(preferred_rate(144, 0, [60, 120]), None);
+    }
+
+    #[test]
+    fn cli_refresh_defaults_to_match_and_keep_is_available_to_doctor() {
+        use clap::Parser;
+        assert_eq!(
+            Cli::parse_from(["host"]).display_refresh,
+            DisplayRefresh::Match
+        );
+        assert_eq!(
+            Cli::parse_from(["host", "doctor", "--display-refresh", "keep"]).display_refresh,
+            DisplayRefresh::Keep
+        );
+        assert!(Cli::try_parse_from(["host", "--display-refresh", "60"]).is_err());
+    }
+
+    #[test]
+    fn keep_and_missing_candidate_do_not_call_display_test() {
+        let keep = approved_refresh(
+            DisplayRefresh::Keep,
+            || -> Option<u32> { panic!("enumerated while keeping") },
+            |_| panic!("tested while keeping"),
+        )
+        .unwrap();
+        assert_eq!(keep, None);
+        let missing = approved_refresh(
+            DisplayRefresh::Match,
+            || None::<u32>,
+            |_| panic!("no candidate to test"),
+        )
+        .unwrap();
+        assert_eq!(missing, None);
+    }
+
+    #[test]
+    fn only_a_typed_unsupported_mode_should_allow_fallback() {
+        for accepted in [false, true] {
+            let mode = approved_refresh(
+                DisplayRefresh::Match,
+                || Some(120),
+                |frequency| {
+                    assert_eq!(*frequency, 120);
+                    Ok(accepted)
+                },
+            )
+            .unwrap();
+            assert_eq!(mode, accepted.then_some(120));
+        }
+        let unexpected = approved_refresh(
+            DisplayRefresh::Match,
+            || Some(120),
+            |_| anyhow::bail!("unexpected CDS_TEST failure"),
+        );
+        assert_eq!(
+            unexpected.unwrap_err().to_string(),
+            "unexpected CDS_TEST failure"
+        );
     }
 }

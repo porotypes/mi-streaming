@@ -3,6 +3,12 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use std::{net::IpAddr, path::PathBuf};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum DisplayRefresh {
+    Match,
+    Keep,
+}
+
 #[derive(Parser, Debug)]
 #[command(
     version,
@@ -30,6 +36,9 @@ pub struct Cli {
     /// GPU adapter index; use doctor to identify adapters/outputs
     #[arg(long, default_value_t = 0, global = true)]
     pub adapter: u32,
+    /// Match desktop refresh to the stream cadence, or keep the current Windows mode
+    #[arg(long, value_enum, default_value_t = DisplayRefresh::Match, global = true)]
+    pub display_refresh: DisplayRefresh,
     /// NVIDIA encoding GPU index (NVENC order, separate from the DXGI capture adapter)
     #[arg(long, default_value_t = 0, global = true)]
     pub nvenc_gpu: u32,
