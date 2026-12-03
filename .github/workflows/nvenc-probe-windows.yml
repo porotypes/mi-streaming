@@ -1,10 +1,5 @@
 name: NVENC Windows probe
 on:
-  push:
-    branches: [codex/nvenc-wifi-latency]
-    paths:
-      - '.github/workflows/nvenc-probe-windows.yml'
-      - 'scripts/stream-simulation/nvenc-switch/**'
   workflow_dispatch:
 
 permissions:
@@ -71,7 +66,7 @@ jobs:
           } finally {
             Remove-Item -LiteralPath $fixture -ErrorAction SilentlyContinue
           }
-          $env:PSNativeCommandUseErrorActionPreference = $false
+          $PSNativeCommandUseErrorActionPreference = $false
           $check = & $probe --check-driver 2>&1
           $check | Write-Output
           if ($LASTEXITCODE -ne 1 -or ($check -join "`n") -notmatch 'Missing NVIDIA driver library|CUDA init status|CUDA device status') { throw 'Unexpected no-GPU diagnostic' }

@@ -99,3 +99,17 @@ For QA on a separate computer, build the same commit, regenerate with
 `fixture-sha256.txt` from the ZIP before running `analyze.py`. If the
 hash differs, do not report PSNR. The default kit pattern emphasizes
 moving detail to exercise rate control; it does not represent every game.
+
+A second build route does not depend on GitHub Actions or MSVC. Using a
+MinGW-w64 x64 cross-compiler and the pinned **Windows** SDK headers from
+the workflow:
+
+```sh
+x86_64-w64-mingw32-g++ -std=c++17 -O2 -static -municode -D_WIN32_WINNT=0x0A00 \
+  -I "$NVENC_HEADERS" -I "$WINDOWS_CUDA_HEADERS" \
+  scripts/stream-simulation/nvenc-switch/probe.cpp -o nvenc-switch.exe
+```
+
+The probe's log and the build manifest distinguish this from the
+MSVC/Actions build. Either binary still needs a real NVIDIA GPU for the
+encoder experiment.

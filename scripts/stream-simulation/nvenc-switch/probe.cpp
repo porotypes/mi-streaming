@@ -1,6 +1,7 @@
 // Standalone synthetic-input NVENC benchmark. Not linked into Mi Streaming.
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -8,8 +9,12 @@
 #include <string>
 #include <vector>
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #else
 #include <dlfcn.h>
@@ -54,7 +59,11 @@ public:
         auto symbol = dlsym(handle_, name);
 #endif
         if (!symbol) throw std::runtime_error(std::string("Missing NVIDIA driver symbol: ") + name);
-        return reinterpret_cast<T>(symbol);
+        // Keep the exact SDK calling convention for the exported name.
+        T entry{};
+        static_assert(sizeof(entry) == sizeof(symbol), "incompatible driver symbol ABI");
+        std::memcpy(&entry, &symbol, sizeof(entry));
+        return entry;
     }
 };
 
