@@ -113,3 +113,27 @@ x86_64-w64-mingw32-g++ -std=c++17 -O2 -static -municode -D_WIN32_WINNT=0x0A00 \
 The probe's log and the build manifest distinguish this from the
 MSVC/Actions build. Either binary still needs a real NVIDIA GPU for the
 encoder experiment.
+
+### Check the one-frame cost, not just the full-frame average
+
+When the portable result contains `build.txt`, the analyzer requires
+`fixture-sha256.txt` and refuses to calculate PSNR on a different reference.
+A manually produced trace without a digest is marked unverified in the JSON.
+The same encoded samples now report luma quality separately in the fixture's
+top bars (2560×170 at 0,0) and moving texture (1400×820 at 440,300). On a
+different fixture these are coordinates only, not automatic HUD detection.
+For each region the report gives the switch frame, worst frame in the next
+30-picture window (including the switch), and pooled PSNR. Pooled PSNR averages
+relative error before converting to dB; it is approximate because the FFmpeg
+per-frame scores are rounded. The report also compares the two 15 Mbps arms
+on matching source frames (rate-only minus forced), instead of subtracting
+the minimum scores of two potentially different frames. These are pixel
+metrics, not an OCR or subjective-playability result.
+
+The probe's fixed 500 kbit VBV and preset-derived strict-GOP setting are not
+the app's default 1,000 kbit VBV at 30 Mbps and explicit strict GOP targeting.
+The bench isolates the switch modes; it doesn't predict the production
+encoder's largest IDR. No re-encode on the NVIDIA PC is needed for the
+additional measurements.
+
+Regression: `python3 scripts/stream-simulation/nvenc-switch/test-analyze.py`.
