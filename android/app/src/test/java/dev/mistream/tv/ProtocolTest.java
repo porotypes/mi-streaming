@@ -31,6 +31,7 @@ public final class ProtocolTest {
         provisioningValidation();
         videoPacketLoss();
         System.out.println("Protocol tests passed (" + assertions + " assertions)");
+        ConnectionHistoryTest.run();
     }
     private static void crossLanguageHeader() {
         byte[] fixture = unhex("4d535431010100010123456789abcdef102030400000000101020304050607080000000300030000aabbcc");

@@ -22,7 +22,7 @@ tasks.register('protocolTest', JavaExec) {
     mainClass = 'dev.mistream.tv.ProtocolTest'
 }
 tasks.register('compileProtocolTest', JavaCompile) {
-    source = files('src/main/java/dev/mistream/tv/Wire.java', 'src/main/java/dev/mistream/tv/VideoAssembler.java', 'src/main/java/dev/mistream/tv/VideoPacketStats.java', 'src/main/java/dev/mistream/tv/AudioJitter.java', 'src/main/java/dev/mistream/tv/Provisioning.java', 'src/test/java/dev/mistream/tv/ProtocolTest.java')
+    source = files('src/main/java/dev/mistream/tv/Wire.java', 'src/main/java/dev/mistream/tv/VideoAssembler.java', 'src/main/java/dev/mistream/tv/VideoPacketStats.java', 'src/main/java/dev/mistream/tv/AudioJitter.java', 'src/main/java/dev/mistream/tv/Provisioning.java', 'src/main/java/dev/mistream/tv/ConnectionHistory.java', 'src/test/java/dev/mistream/tv/ProtocolTest.java', 'src/test/java/dev/mistream/tv/ConnectionHistoryTest.java')
     classpath = files()
     destinationDirectory = layout.buildDirectory.dir('protocol-test')
     options.encoding = 'UTF-8'

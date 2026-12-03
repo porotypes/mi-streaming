@@ -21,7 +21,7 @@ adb shell am start -n dev.mistream.tv/.MainActivity
 
 1. PC 启动推流端，查看局域网 IP 与配对口令。
 2. 电视输入 IP、端口（默认 47990）、口令；选择 1440p60 / 1080p60 和码率，点击开始串流。
-3. 电脑端或电视连接页可设置是否显示推流信息、左上 / 右上 / 左下 / 右下角位置，设置会保存。播放时按确定 / 菜单 / 信息键临时切换统计面板；按返回键断开。进入后台和显示表面销毁会自动停止。
+3. 电脑端或电视连接页可设置是否显示推流信息、左上 / 右上 / 左下 / 右下角位置，电脑接受连接后才保存配置。连接失败或取消会保留上次成功设置；可以在电视连接页点“恢复上次成功配置”填回设置，再手动连接。播放时按确定 / 菜单 / 信息键临时切换统计面板；按返回键断开。进入后台和显示表面销毁会自动停止。
 
 推荐从 1440p60、30 Mbps 开始；网络不稳可降至 20 Mbps 或 1080p60。将电视切到游戏模式，关闭插帧、运动补偿等后处理。画质、画面延迟与电视的解码器和后处理相关，需在小米 ES65 真机验证。
 
@@ -41,7 +41,7 @@ adb shell am start -n dev.mistream.tv/.MainActivity
 
 ## 协议测试
 
-`:app:protocolTest` 不依赖测试框架或模拟器，覆盖 Rust 跨语言报文、FEC 任意单片丢失、短尾包、校验包先到、重复包、序号回绕、失帧后关键帧恢复、音频重排和无效输入边界。
+`:app:protocolTest` 不依赖测试框架或模拟器，覆盖 Rust 跨语言报文、FEC 任意单片丢失、短尾包、校验包先到、重复包、序号回绕、失帧后关键帧恢复、音频重排、无效输入边界，以及失败或过期的连接回调不会覆盖上次成功配置。
 
 `:app:audioPlayerTest` 使用 `android/audio-test` 的独立 AudioTrack 替身，验证缓冲请求、拥塞清理、过时包、欠载回退和固件最低缓冲；替身不打入 APK，测试不能替代真机音频验证。
 
@@ -49,7 +49,7 @@ adb shell am start -n dev.mistream.tv/.MainActivity
 
 ```powershell
 New-Item -ItemType Directory -Force app/build/protocol-test | Out-Null
-javac -encoding UTF-8 -d app/build/protocol-test app/src/main/java/dev/mistream/tv/Wire.java app/src/main/java/dev/mistream/tv/VideoAssembler.java app/src/main/java/dev/mistream/tv/VideoPacketStats.java app/src/main/java/dev/mistream/tv/AudioJitter.java app/src/main/java/dev/mistream/tv/Provisioning.java app/src/test/java/dev/mistream/tv/ProtocolTest.java
+javac -encoding UTF-8 -d app/build/protocol-test app/src/main/java/dev/mistream/tv/Wire.java app/src/main/java/dev/mistream/tv/VideoAssembler.java app/src/main/java/dev/mistream/tv/VideoPacketStats.java app/src/main/java/dev/mistream/tv/AudioJitter.java app/src/main/java/dev/mistream/tv/Provisioning.java app/src/main/java/dev/mistream/tv/ConnectionHistory.java app/src/test/java/dev/mistream/tv/ProtocolTest.java app/src/test/java/dev/mistream/tv/ConnectionHistoryTest.java
 java -cp app/build/protocol-test dev.mistream.tv.ProtocolTest
 ```
 
@@ -57,6 +57,6 @@ java -cp app/build/protocol-test dev.mistream.tv.ProtocolTest
 
 PC 界面可通过 ADB 对 `dev.mistream.tv/.MainActivity` 发出显式组件启动，附带 `host`（数字 IP）、`port`（整数）、`token`（32 位十六进制字符串）、`width`、`height`、`bitrate_mbps`（20 / 30 / 40 / 50）、`audio`、`autostart`（两个布尔值）。这 8 个字段必须存在且类型正确，不接受 URI。可选字段 `statsVisible`（布尔值，默认 true）与 `statsCorner`（top-left / top-right / bottom-left / bottom-right，默认 top-left）控制统计叠层，省略时兼容旧版电脑端。无效字段不会覆盖已保存配置，也不会启动捕获。
 
-配置在应用私有偏好中保存；`autostart=true` 等待界面处于前台、显示表面有效和上一会话关闭后才连接。已有任务通过 `singleTask` / `onNewIntent` 更新配置；新配置先结束旧会话。此入口仅负责接收本机显式启动参数，PC 推流端仍需要验证会话口令。
+有效配置先填入当前连接表单，电脑确认新的串流会话后才写入应用私有偏好；`autostart=false` 不会连接或覆盖上次成功配置。`autostart=true` 等待界面处于前台、显示表面有效和上一会话关闭后才连接。已有任务通过 `singleTask` / `onNewIntent` 更新配置；新配置先结束旧会话。此入口仅负责接收本机显式启动参数，PC 推流端仍需要验证会话口令。
 
 协议细节见 [`../docs/protocol.md`](../docs/protocol.md)。

@@ -43,8 +43,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private EditText host, port, token;
     private Spinner resolution, bitrate, statsCorner;
     private CheckBox audio, statsEnabled;
-    private Button connect;
+    private Button connect, restoreProfile;
     private SharedPreferences preferences;
+    private ConnectionHistory history;
     private StreamSession session;
     private int connectionGeneration;
     private int closingSessions;
@@ -126,6 +127,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         statsEnabled.setOnCheckedChangeListener((button, checked) -> statsCorner.setEnabled(checked));
         overlayOptions.addView(statsCorner, new LinearLayout.LayoutParams(dp(130), dp(40)));
         form.addView(overlayOptions, new LinearLayout.LayoutParams(-1, -2));
+
+        history = new ConnectionHistory(readWorkingProfile(), this::persistSettings);
+        restoreProfile = new Button(this);
+        restoreProfile.setText("恢复上次成功配置");
+        restoreProfile.setVisibility(history.working() == null ? View.GONE : View.VISIBLE);
+        restoreProfile.setOnClickListener(v -> restoreWorkingProfile());
+        form.addView(restoreProfile, new LinearLayout.LayoutParams(-1, dp(40)));
         connect = new Button(this); connect.setText("开始串流  →"); connect.setTextSize(16); connect.setAllCaps(false);
         connect.setTypeface(null, Typeface.BOLD); connect.setBackground(buttonBackground());
         connect.setTextColor(new ColorStateList(new int[][]{new int[]{android.R.attr.state_focused}, new int[]{}}, new int[]{BACKGROUND, TEXT}));
@@ -149,7 +157,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         statsParams.setMargins(dp(24), 0, dp(24), dp(24)); root.addView(stats, statsParams);
         setContentView(root);
         if (host.getText().length() > 0 && token.getText().length() > 0) connect.requestFocus(); else host.requestFocus();
-        applyProvisioning(getIntent());
+        if (savedInstanceState == null) applyProvisioning(getIntent());
     }
 
     @Override protected void onNewIntent(Intent intent) {
@@ -174,7 +182,6 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             host.setText(provision.host); port.setText(String.format(java.util.Locale.ROOT, "%d", provision.port)); token.setText(provision.token);
             resolution.setSelection(provision.width == 2560 ? 0 : 1); bitrate.setSelection(provision.bitrateIndex); audio.setChecked(provision.audio);
             statsEnabled.setChecked(provision.statsVisible); statsCorner.setSelection(Provisioning.cornerIndex(provision.statsCorner));
-            persistSettings(provision.host, provision.port, provision.token);
             error.setText("已接收电脑配置，可开始串流"); error.setTextColor(MUTED); connect.requestFocus();
             pendingAutoStart = provision.autostart;
             maybeAutoStart();
@@ -191,10 +198,45 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         handler.post(() -> { if (requestedGeneration == provisioningGeneration && foreground && !isFinishing()) connect(); });
     }
 
-    private void persistSettings(String address, int controlPort, String secret) {
-        preferences.edit().putString("host", address).putString("port", Integer.toString(controlPort)).putString("token", secret)
-                .putInt("resolution", resolution.getSelectedItemPosition()).putInt("bitrate", bitrate.getSelectedItemPosition()).putBoolean("audio", audio.isChecked())
-                .putBoolean("statsVisible", statsEnabled.isChecked()).putString("statsCorner", Provisioning.STATS_CORNERS[statsCorner.getSelectedItemPosition()]).apply();
+    private ConnectionHistory.Profile readWorkingProfile() {
+        // Legacy preferences still prefill the form, but may belong to a failed attempt.
+        if (!preferences.getBoolean("verifiedProfile", false)) return null;
+        try {
+            int savedPort = Integer.parseInt(preferences.getString("port", "47990"));
+            String address = preferences.getString("host", ""), secret = preferences.getString("token", "");
+            if (savedPort < 1 || savedPort > 65535 || address.isEmpty() || secret.isEmpty()) return null;
+            int savedResolution = preferences.getInt("resolution", 0) == 1 ? 1 : 0;
+            int savedBitrate = Math.max(0, Math.min(3, preferences.getInt("bitrate", 0)));
+            int savedCorner = Math.max(0, Provisioning.cornerIndex(preferences.getString("statsCorner", "top-left")));
+            return new ConnectionHistory.Profile(address, savedPort, secret, savedResolution, savedBitrate,
+                    preferences.getBoolean("audio", true), preferences.getBoolean("statsVisible", true),
+                    Provisioning.STATS_CORNERS[savedCorner]);
+        } catch (NumberFormatException invalid) { return null; }
+    }
+
+    private ConnectionHistory.Profile currentProfile(String address, int controlPort, String secret) {
+        return new ConnectionHistory.Profile(address, controlPort, secret, resolution.getSelectedItemPosition(),
+                bitrate.getSelectedItemPosition(), audio.isChecked(), statsEnabled.isChecked(),
+                Provisioning.STATS_CORNERS[statsCorner.getSelectedItemPosition()]);
+    }
+
+    private void persistSettings(ConnectionHistory.Profile profile) {
+        preferences.edit().putString("host", profile.address).putString("port", Integer.toString(profile.port))
+                .putString("token", profile.secret).putInt("resolution", profile.resolution).putInt("bitrate", profile.bitrateIndex)
+                .putBoolean("audio", profile.audio).putBoolean("statsVisible", profile.statsVisible)
+                .putString("statsCorner", profile.statsCorner).putBoolean("verifiedProfile", true).apply();
+    }
+
+    private void restoreWorkingProfile() {
+        ConnectionHistory.Profile profile = history.working();
+        if (profile == null || session != null) return;
+        // Restore only: this unambiguously never starts PC capture.
+        pendingAutoStart = false;
+        provisioningGeneration++;
+        host.setText(profile.address); port.setText(Integer.toString(profile.port)); token.setText(profile.secret);
+        resolution.setSelection(profile.resolution); bitrate.setSelection(profile.bitrateIndex); audio.setChecked(profile.audio);
+        statsEnabled.setChecked(profile.statsVisible); statsCorner.setSelection(Provisioning.cornerIndex(profile.statsCorner));
+        error.setText("已恢复上次成功配置，按开始串流连接"); error.setTextColor(MUTED); connect.requestFocus();
     }
 
     private void connect() {
@@ -208,24 +250,27 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             showError("请填写电脑 IP / 主机名、有效端口和配对口令"); return;
         }
         if (!surface.getHolder().getSurface().isValid()) { showError("显示表面尚未准备好，请重试"); return; }
-        persistSettings(address, controlPort, secret);
-        int width = resolution.getSelectedItemPosition() == 0 ? 2560 : 1920;
-        int height = resolution.getSelectedItemPosition() == 0 ? 1440 : 1080;
+        ConnectionHistory.Profile attempt = currentProfile(address, controlPort, secret);
+        int width = attempt.resolution == 0 ? 2560 : 1920;
+        int height = attempt.resolution == 0 ? 1440 : 1080;
         int[] rates = {30, 20, 40, 50};
-        StreamSession.Config config = new StreamSession.Config(address, controlPort, secret, width, height, rates[bitrate.getSelectedItemPosition()], audio.isChecked());
+        StreamSession.Config config = new StreamSession.Config(address, controlPort, secret, width, height, rates[attempt.bitrateIndex], attempt.audio);
         InputMethodManager keyboard = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
         keyboard.hideSoftInputFromWindow(host.getWindowToken(), 0);
         final int generation = ++connectionGeneration;
+        history.connecting(attempt);
         session = new StreamSession(config, surface.getHolder().getSurface(), new StreamSession.Listener() {
             @Override public void connected(String description) {
                 runOnUiThread(() -> {
                     if (generation != connectionGeneration || session == null) return;
+                    if (history.accepted(attempt)) restoreProfile.setVisibility(View.VISIBLE);
                     status.setText(getString(R.string.connected_status, description));
                     handler.postDelayed(hideStatus, 4000);
                 });
             }
             @Override public void closed(String reason) {
                 runOnUiThread(() -> {
+                    history.abandoned(attempt);
                     if (generation != connectionGeneration) {
                         closingSessions = Math.max(0, closingSessions - 1); maybeAutoStart(); return;
                     }
@@ -235,7 +280,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         });
         setupLayer.setVisibility(View.GONE); surface.requestFocus();
         status.setText("正在连接电脑并初始化 HEVC 硬解…\n返回键可取消"); status.setVisibility(View.VISIBLE);
-        showStats = statsEnabled.isChecked();
+        showStats = attempt.statsVisible;
         positionStats(); stats.setText("正在测量串流信息…"); stats.setVisibility(showStats ? View.VISIBLE : View.GONE);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         preferLowLatencyDisplay(true);
@@ -246,6 +291,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private void disconnect(String message) {
         StreamSession active = session;
         if (active == null) return;
+        history.canceled();
         connectionGeneration++; session = null; closingSessions++; active.close(); restoreSetup(message);
     }
     private void restoreSetup(String message) {
