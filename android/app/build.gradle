@@ -39,6 +39,7 @@ tasks.register('audioPlayerTest', JavaExec) {
 }
 tasks.register('compileAudioPlayerTest', JavaCompile) {
     source = files('src/main/java/dev/mistream/tv/AudioPlayer.java',
+            'src/main/java/dev/mistream/tv/AudioJitter.java', 'src/main/java/dev/mistream/tv/Wire.java',
             fileTree('../audio-test/src') { include '**/*.java' })
     classpath = files()
     destinationDirectory = layout.buildDirectory.dir('audio-player-test')

@@ -2,6 +2,7 @@ package dev.mistream.tv;
 
 import android.media.AudioTrack;
 import java.lang.reflect.Field;
+import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.function.BooleanSupplier;
@@ -157,6 +158,32 @@ public final class AudioPlayerCheck {
         }
     }
 
+    private static Wire.Packet wireAudio(int sequence, byte sample) {
+        byte[] data = new byte[Wire.HEADER + 960];
+        ByteBuffer.wrap(data).putInt(0x4d535431).put((byte) 1).put((byte) Wire.AUDIO)
+                .putShort((short) 0).putLong(7).putInt(sequence).putShort((short) 0).putShort((short) 1)
+                .putLong(sequence * 5000L).putInt(960).putShort((short) 960).putShort((short) 0);
+        Arrays.fill(data, Wire.HEADER, data.length, sample);
+        return Wire.parse(data, data.length, 7);
+    }
+
+    private static void endpointPauseWithContiguousSequence() throws Exception {
+        try (AudioPlayer player = start(0)) {
+            AudioJitter jitter = new AudioJitter(player::offer);
+            AudioTrack.advancePlaybackHead = true;
+            AudioTrack.gate.countDown();
+            jitter.offer(wireAudio(10, (byte) 1), System.nanoTime());
+            await(() -> AudioTrack.writes.size() == 1);
+            // The host's first endpoint reopen waits at least 100 ms.
+            Thread.sleep(100);
+            jitter.offer(wireAudio(11, (byte) 2), System.nanoTime());
+            await(() -> AudioTrack.writes.size() == 2);
+            check(jitter.gaps == 0, "reopen does not manufacture packet loss");
+            check(AudioTrack.flushes == 1 && AudioTrack.writes.equals(Arrays.asList(1, 2)),
+                    "existing idle reset flushes native playback before new endpoint PCM");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         overflow();
         expiration();
@@ -165,6 +192,7 @@ public final class AudioPlayerCheck {
         underrunRecovery();
         stalledStartupRecovery();
         firmwareMinimum();
+        endpointPauseWithContiguousSequence();
         System.out.println("AudioPlayer mocked playback checks passed: " + checks);
     }
 }
