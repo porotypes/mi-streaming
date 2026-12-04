@@ -10,6 +10,9 @@ $PackageRoot = (Resolve-Path -LiteralPath $PackageRoot).Path
 foreach ($name in @('mi-stream-desktop.exe', 'mi-stream-host.exe', 'manifest.json', 'artifacts/mi-stream-tv-debug.apk')) {
     if (-not (Test-Path -LiteralPath (Join-Path $PackageRoot $name) -PathType Leaf)) { throw "Incomplete package: $name" }
 }
+if (-not (Test-Path -LiteralPath (Join-Path $PackageRoot 'docs') -PathType Container)) {
+    throw 'Incomplete package: docs'
+}
 & (Join-Path $PSScriptRoot 'setup-webview2.ps1')
 $build = Join-Path $root ('artifacts/single-file-build-' + [Guid]::NewGuid().ToString('N'))
 $payload = Join-Path $build 'payload'
@@ -17,7 +20,7 @@ $null = New-Item -ItemType Directory -Path $payload
 foreach ($name in @('mi-stream-desktop.exe', 'mi-stream-host.exe', 'LICENSE', 'THIRD_PARTY.md', 'README.md')) {
     Copy-Item -LiteralPath (Join-Path $PackageRoot $name) -Destination (Join-Path $payload $name)
 }
-Copy-Item -LiteralPath (Join-Path $PackageRoot 'docs') -Destination (Join-Path $payload 'docs') -Recurse
+& (Join-Path $PSScriptRoot 'copy-release-docs.ps1') -SourceRoot $PackageRoot -DestinationRoot $payload
 $null = New-Item -ItemType Directory -Path (Join-Path $payload 'tools')
 foreach ($name in @('ffmpeg', 'adb', 'rust-licenses', 'ui-licenses')) {
     Copy-Item -LiteralPath (Join-Path $PackageRoot "tools/$name") -Destination (Join-Path $payload "tools/$name") -Recurse
