@@ -217,6 +217,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         keyboard.hideSoftInputFromWindow(host.getWindowToken(), 0);
         final int generation = ++connectionGeneration;
         session = new StreamSession(config, surface.getHolder().getSurface(), new StreamSession.Listener() {
+            @Override public void preparingHost() {
+                runOnUiThread(() -> {
+                    if (generation != connectionGeneration || session == null) return;
+                    status.setText(R.string.preparing_host_status);
+                });
+            }
             @Override public void connected(String description) {
                 runOnUiThread(() -> {
                     if (generation != connectionGeneration || session == null) return;

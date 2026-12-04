@@ -2,9 +2,7 @@ package dev.mistream.tv;
 
 import android.view.Surface;
 import org.json.JSONObject;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
@@ -16,7 +14,10 @@ import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 
 final class StreamSession implements AutoCloseable {
+    // Auto may probe both vendors (2 s each) and then wait up to 5 s for audio.
+    private static final long START_REPLY_TIMEOUT_NS = 12_000_000_000L;
     interface Listener {
+        default void preparingHost() { }
         void connected(String description);
         void closed(String reason);
     }
@@ -72,13 +73,17 @@ final class StreamSession implements AutoCloseable {
             Socket socket = new Socket(); tcp = socket;
             if (!running) return;
             socket.connect(new InetSocketAddress(address, config.port), 5000);
-            socket.setTcpNoDelay(true); socket.setSoTimeout(5000);
+            socket.setTcpNoDelay(true);
             OutputStream output = socket.getOutputStream();
-            Lines lines = new Lines(socket.getInputStream());
+            ControlLines lines = new ControlLines(socket);
             send(output, new JSONObject().put("type", "start").put("token", config.token)
                     .put("udp_port", udpSocket.getLocalPort()).put("width", config.width).put("height", config.height)
                     .put("fps", 60).put("bitrate_mbps", config.bitrate).put("audio", config.audio));
-            JSONObject response = new JSONObject(lines.next());
+            long replyDeadline = System.nanoTime() + START_REPLY_TIMEOUT_NS;
+            if (!running) return;
+            listener.preparingHost();
+            JSONObject response = new JSONObject(lines.nextBefore(replyDeadline));
+            if (!running) return;
             if (!response.optString("type").equals("started"))
                 throw new IOException(response.optString("message", "PC 未接受串流请求"));
             String sessionText = response.getString("session_id");
@@ -197,21 +202,5 @@ final class StreamSession implements AutoCloseable {
     }
     private static void send(OutputStream stream, JSONObject message) throws IOException {
         stream.write((message.toString() + "\n").getBytes(StandardCharsets.UTF_8)); stream.flush();
-    }
-    private static final class Lines {
-        final InputStream input;
-        final ByteArrayOutputStream partial = new ByteArrayOutputStream(512);
-        Lines(InputStream input) { this.input = input; }
-        String next() throws IOException {
-            while (true) {
-                int value = input.read();
-                if (value < 0) throw new IOException("PC 已断开连接");
-                if (value == '\n') {
-                    String line = partial.toString(StandardCharsets.UTF_8.name()); partial.reset(); return line;
-                }
-                if (partial.size() >= 4096) throw new IOException("控制消息过长");
-                partial.write(value);
-            }
-        }
     }
 }

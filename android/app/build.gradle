@@ -46,3 +46,19 @@ tasks.register('compileAudioPlayerTest', JavaCompile) {
     sourceCompatibility = '17'
     targetCompatibility = '17'
 }
+
+// Loopback checks for absolute Start reply timing and partial control lines.
+tasks.register('controlReplyTest', JavaExec) {
+    dependsOn 'compileControlReplyTest'
+    classpath = files(layout.buildDirectory.dir('control-reply-test'))
+    mainClass = 'dev.mistream.tv.ControlLinesCheck'
+}
+tasks.register('compileControlReplyTest', JavaCompile) {
+    source = files('src/main/java/dev/mistream/tv/ControlLines.java',
+            '../control-test/src/dev/mistream/tv/ControlLinesCheck.java')
+    classpath = files()
+    destinationDirectory = layout.buildDirectory.dir('control-reply-test')
+    options.encoding = 'UTF-8'
+    sourceCompatibility = '17'
+    targetCompatibility = '17'
+}
