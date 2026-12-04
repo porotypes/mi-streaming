@@ -4,6 +4,7 @@ mod display;
 mod encoder;
 #[path = "../../common/state_dir.rs"]
 mod state_dir;
+mod timing;
 mod ui;
 mod video_queue;
 
@@ -63,8 +64,12 @@ fn main() -> Result<()> {
     if let Err(error) = display::recover() {
         eprintln!("Display recovery still pending: {error:#}");
     }
-    if matches!(cli.command, Some(Commands::Doctor)) {
-        return encoder::doctor(&cli);
+    if let Some(Commands::Doctor { nvenc_timing }) = &cli.command {
+        return if *nvenc_timing {
+            encoder::doctor_nvenc_timing(&cli)
+        } else {
+            encoder::doctor(&cli)
+        };
     }
     anyhow::ensure!(
         cli.ffmpeg.exists(),

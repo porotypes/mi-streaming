@@ -227,14 +227,43 @@ fn probe_one(
     frames: usize,
     timeout: Duration,
 ) -> Result<()> {
+    let a = probe_args(cli, s, encoder, frames)?;
+    let result = run_probe(&cli.ffmpeg, a, timeout, 16 * 1024 * 1024, 16 * 1024)?;
+    ensure!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.errors).trim()
+    );
+    check_bitstream(&result.output, frames)
+}
+
+fn probe_args(cli: &Cli, s: &Start, encoder: Encoder, frames: usize) -> Result<Vec<String>> {
     let mut a = args(cli, s, encoder)?;
     let output_index = a.len() - 3;
     a.splice(
         output_index..output_index,
         ["-frames:v".into(), frames.to_string()],
     );
-    let mut child = command(&cli.ffmpeg)
-        .args(a)
+    Ok(a)
+}
+
+struct ProbeOutput {
+    output: Vec<u8>,
+    errors: Vec<u8>,
+    status: std::process::ExitStatus,
+    elapsed: Duration,
+}
+
+fn run_probe(
+    ffmpeg: &Path,
+    args: Vec<String>,
+    timeout: Duration,
+    output_limit: usize,
+    error_limit: usize,
+) -> Result<ProbeOutput> {
+    let start = Instant::now();
+    let mut child = command(ffmpeg)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -242,8 +271,8 @@ fn probe_one(
         .context("Start FFmpeg; run scripts/setup-ffmpeg.ps1 or specify --ffmpeg")?;
     let stdout = child.stdout.take().context("Probe stdout")?;
     let stderr = child.stderr.take().context("Probe stderr")?;
-    let output_reader = thread::spawn(move || drain_bounded(stdout, 16 * 1024 * 1024));
-    let error_reader = thread::spawn(move || drain_bounded(stderr, 16 * 1024));
+    let output_reader = thread::spawn(move || drain_bounded(stdout, output_limit));
+    let error_reader = thread::spawn(move || drain_bounded(stderr, error_limit));
     let deadline = Instant::now() + timeout;
     let wait_result = loop {
         match child.try_wait() {
@@ -268,13 +297,12 @@ fn probe_one(
     let errors = error_reader
         .join()
         .map_err(|_| anyhow::anyhow!("Probe error reader failed"))??;
-    let status = wait_result?;
-    ensure!(
-        status.success(),
-        "{}",
-        String::from_utf8_lossy(&errors).trim()
-    );
-    check_bitstream(&output, frames)
+    Ok(ProbeOutput {
+        output,
+        errors,
+        status: wait_result?,
+        elapsed: start.elapsed(),
+    })
 }
 
 fn drain_bounded(mut reader: impl Read, limit: usize) -> std::io::Result<Vec<u8>> {
@@ -350,16 +378,7 @@ pub fn doctor(cli: &Cli) -> Result<()> {
         "\nTesting {} hardware capture + encode (2560x1440@60)...",
         cli.encoder.label()
     );
-    let s = Start {
-        message_type: "start".into(),
-        token: String::new(),
-        udp_port: 47992,
-        width: 2560,
-        height: 1440,
-        fps: 60,
-        bitrate_mbps: 30,
-        audio: false,
-    };
+    let s = doctor_profile();
     let _display = crate::display::RefreshGuard::acquire(cli, s.fps)?;
     let selected = probe(cli, &s)?;
     probe_one(cli, &s, selected, 120, Duration::from_secs(10))?;
@@ -372,6 +391,147 @@ pub fn doctor(cli: &Cli) -> Result<()> {
             "NVENC: Desktop Duplication capture + CPU BT.709/NV12 conversion + NVIDIA hardware HEVC encoding."
         );
     }
+    Ok(())
+}
+
+fn doctor_profile() -> Start {
+    Start {
+        message_type: "start".into(),
+        token: String::new(),
+        udp_port: 47992,
+        width: 2560,
+        height: 1440,
+        fps: 60,
+        bitrate_mbps: 30,
+        audio: false,
+    }
+}
+
+fn enable_nvenc_timing(mut args: Vec<String>) -> Result<Vec<String>> {
+    let graph_pos = args
+        .iter()
+        .position(|s| s == "-filter_complex")
+        .context("NVENC capture graph")?
+        + 1;
+    let (source, processing) = args[graph_pos]
+        .split_once(",hwdownload,")
+        .context("NVENC readback")?;
+    ensure!(
+        processing.ends_with(",format=nv12"),
+        "Unexpected NVENC conversion graph"
+    );
+    args[graph_pos] = format!(
+        "{source},bench@mi_prep_start=action=start,hwdownload,{processing},bench@mi_prep_end=action=stop"
+    );
+    let level = args
+        .iter()
+        .position(|s| s == "-loglevel")
+        .context("FFmpeg log level")?;
+    args[level + 1] = "info".into();
+    args.splice(0..0, ["-debug_ts".into(), "-nostats".into()]);
+    Ok(args)
+}
+
+fn timing_ffmpeg_version(ffmpeg: &Path) -> Result<String> {
+    let result = run_probe(
+        ffmpeg,
+        vec!["-version".into()],
+        Duration::from_secs(5),
+        4096,
+        4096,
+    )
+    .context("Timing FFmpeg version check")?;
+    ensure!(
+        result.status.success(),
+        "Timing FFmpeg version check failed ({})",
+        result.status
+    );
+    let output = String::from_utf8_lossy(&result.output);
+    let version = output
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("ffmpeg version "))
+        .and_then(|version| version.split_ascii_whitespace().next())
+        .context("FFmpeg version not found")?;
+    let base = version.strip_prefix('n').unwrap_or(version);
+    ensure!(
+        (base == "9.0.2" || base.starts_with("9.0.2-") || base.starts_with("9.0.2+"))
+            && version.len() <= 80
+            && version
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._+".contains(&b)),
+        "NVENC timing requires the bundled FFmpeg 9.0.2 binary"
+    );
+    Ok(version.into())
+}
+
+pub fn doctor_nvenc_timing(cli: &Cli) -> Result<()> {
+    const FRAMES: usize = 300;
+    const WARMUP: usize = 60;
+    const OUTPUT_LIMIT: usize = 40 * 1024 * 1024;
+    const TRACE_LIMIT: usize = 4 * 1024 * 1024;
+    ensure!(
+        cli.encoder == Encoder::Nvenc && !cli.test_pattern,
+        "Use --encoder nvenc with desktop capture for --nvenc-timing"
+    );
+    let version = timing_ffmpeg_version(&cli.ffmpeg)?;
+    let s = doctor_profile();
+    let _display = crate::display::RefreshGuard::acquire(cli, s.fps)?;
+    let uninstrumented = probe_args(cli, &s, Encoder::Nvenc, FRAMES)?;
+    let preset = uninstrumented
+        .windows(2)
+        .find(|pair| pair[0] == "-preset")
+        .map(|pair| pair[1].clone())
+        .context("NVENC preset")?;
+    let instrumented = enable_nvenc_timing(uninstrumented.clone())?;
+    let run = |args, log_bytes, phase| -> Result<ProbeOutput> {
+        let result = run_probe(
+            &cli.ffmpeg,
+            args,
+            Duration::from_secs(15),
+            OUTPUT_LIMIT,
+            log_bytes,
+        )
+        .with_context(|| format!("{phase} NVENC timing run"))?;
+        ensure!(
+            result.status.success(),
+            "{phase} NVENC run failed ({}); no timing conclusion for this run",
+            result.status
+        );
+        ensure!(
+            result.output.len() < OUTPUT_LIMIT,
+            "{phase} NVENC video reached the size limit"
+        );
+        check_bitstream(&result.output, FRAMES)
+            .with_context(|| format!("{phase} NVENC bitstream"))?;
+        Ok(result)
+    };
+    let baseline_elapsed = run(uninstrumented, 16 * 1024, "Baseline")?.elapsed;
+    let traced = run(instrumented, TRACE_LIMIT, "Instrumented")?;
+    ensure!(
+        traced.errors.len() < TRACE_LIMIT,
+        "FFmpeg timing log reached its size limit"
+    );
+    let summaries = crate::timing::summarize(&traced.errors, FRAMES, WARMUP);
+    let complete = summaries.mux_rows == FRAMES
+        && summaries.prep_rows >= FRAMES
+        && summaries.prepare_readback_scale.samples * 100 >= (FRAMES - WARMUP) * 95;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "schema": 1, "ffmpeg_version": version, "adapter": cli.adapter, "monitor": cli.monitor,
+        "nvenc_gpu": cli.nvenc_gpu, "nvenc_preset": preset,
+        "frames_per_run": FRAMES, "warmup_frames": WARMUP, "width": s.width,
+            "height": s.height, "fps": s.fps, "bitrate_mbps": s.bitrate_mbps, "encoder": "nvenc",
+            "baseline_run_ms": baseline_elapsed.as_secs_f64() * 1000.0,
+            "instrumented_run_ms": traced.elapsed.as_secs_f64() * 1000.0,
+            "trace_complete": complete, "trace": summaries
+        }))?
+    );
+    ensure!(
+        complete,
+        "FFmpeg timing input incomplete or unsupported; do not infer a GPU bottleneck"
+    );
     Ok(())
 }
 
@@ -416,6 +576,28 @@ mod tests {
         });
         assert!(result.unwrap_err().to_string().contains("Driver missing"));
         assert_eq!(attempted, [Encoder::Nvenc]);
+    }
+
+    #[test]
+    fn timing_mode_changes_only_diagnostic_flags_and_tags_existing_nvenc_graph() {
+        let cli = Cli::parse_from(["host", "--encoder", "nvenc", "doctor", "--nvenc-timing"]);
+        let original = probe_args(&cli, &doctor_profile(), Encoder::Nvenc, 300).unwrap();
+        let flagged = enable_nvenc_timing(original.clone()).unwrap();
+        assert_eq!(&flagged[..2], ["-debug_ts", "-nostats"]);
+        assert_eq!(option(&flagged, "-loglevel"), "info");
+        assert_eq!(option(&flagged, "-frames:v"), "300");
+        let mut restored = flagged[2..].to_vec();
+        let graph_pos = restored
+            .iter()
+            .position(|s| s == "-filter_complex")
+            .unwrap()
+            + 1;
+        restored[graph_pos] = restored[graph_pos]
+            .replace(",bench@mi_prep_start=action=start", "")
+            .replace(",bench@mi_prep_end=action=stop", "");
+        let log_pos = restored.iter().position(|s| s == "-loglevel").unwrap() + 1;
+        restored[log_pos] = "warning".into();
+        assert_eq!(restored, original);
     }
 
     #[test]

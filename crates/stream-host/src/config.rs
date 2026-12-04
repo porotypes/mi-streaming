@@ -77,7 +77,11 @@ impl Encoder {
 #[derive(Subcommand, Debug)]
 pub enum Commands {
     Serve,
-    Doctor,
+    Doctor {
+        /// Compare short uninstrumented and instrumented NVIDIA desktop capture runs
+        #[arg(long)]
+        nvenc_timing: bool,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
