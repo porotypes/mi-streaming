@@ -124,8 +124,7 @@ final class StreamSession implements AutoCloseable {
         } catch (Exception ex) {
             if (running && failure == null) failure = VideoDecoder.usefulMessage(ex);
         } finally {
-            running = false;
-            closeSockets();
+            close();
             if (receiver != null && receiver != Thread.currentThread())
                 try { receiver.join(500); } catch (InterruptedException ex) { Thread.currentThread().interrupt(); }
             VideoDecoder video = decoder; if (video != null) video.close();
@@ -190,7 +189,11 @@ final class StreamSession implements AutoCloseable {
                 invalidPackets);
     }
 
-    @Override public void close() { running = false; closeSockets(); }
+    @Override public void close() {
+        running = false;
+        AudioPlayer player = audio; if (player != null) player.stop();
+        closeSockets();
+    }
     private void closeSockets() {
         DatagramSocket datagram = udp; if (datagram != null) datagram.close();
         Socket socket = tcp; if (socket != null) try { socket.close(); } catch (IOException ignored) { }

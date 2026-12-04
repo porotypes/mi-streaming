@@ -1,9 +1,6 @@
 package android.util;
 
-/** Diagnostics remain visible when the real worker runs in standalone JVM tests. */
+/** Logcat substitute without console I/O on the timing-sensitive PCM worker. */
 public final class Log {
-    public static int i(String tag, String message) {
-        System.out.println(tag + ": " + message);
-        return 0;
-    }
+    public static int i(String tag, String message) { return 0; }
 }

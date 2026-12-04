@@ -4,6 +4,8 @@ import android.media.AudioTrack;
 import java.lang.reflect.Field;
 import java.util.Arrays;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 
 /** Exercises the real playback worker against a controllable AudioTrack double. */
@@ -157,6 +159,91 @@ public final class AudioPlayerCheck {
         }
     }
 
+    private static void replaceDeadTrack() throws Exception {
+        AtomicReference<String> failure = new AtomicReference<>();
+        AudioTrack.reset(0);
+        AudioTrack.replacementGate = new CountDownLatch(1);
+        try (AudioPlayer player = new AudioPlayer(failure::set)) {
+            AudioTrack.gate.countDown();
+            player.offer(packet(1), false);
+            await(() -> AudioTrack.plays == 1);
+            AudioTrack.errorAfterShortWrite = AudioTrack.ERROR_DEAD_OBJECT;
+            player.offer(packet(2), false);
+            await(() -> AudioTrack.builds == 2);
+            check(AudioTrack.trace.contains("write:1:2:0:4")
+                    && AudioTrack.trace.contains("error:1:4:-6"), "dead object follows a real partial write");
+            check(AudioTrack.releases == 1, "failed track released before replacement installation");
+            player.offer(packet(3), false);
+            player.offer(packet(4), false);
+            AudioTrack.replacementGate.countDown();
+            await(() -> player.resets == 1);
+            player.offer(packet(5), false);
+            await(() -> AudioTrack.plays == 2);
+            check(AudioTrack.trace.contains("write:2:5:0:960")
+                    && AudioTrack.writes.equals(Arrays.asList(1, 2, 5)),
+                    "replacement only accepts new PCM, starts at offset zero");
+            check(failure.get() == null && player.bufferFrames == 480 && AudioTrack.flushes == 0,
+                    "successful rebuild preserves session and resets per-track state");
+            AudioTrack.nextError = AudioTrack.ERROR_DEAD_OBJECT;
+            player.offer(packet(6), false);
+            await(() -> failure.get() != null);
+            check(failure.get().contains("-6") && AudioTrack.builds == 2, "second failure never loops");
+        } finally { AudioTrack.replacementGate.countDown(); }
+        check(AudioTrack.releases == 2, "both tracks released exactly once");
+    }
+
+    private static void fatalWritesAndFailedReplacement() throws Exception {
+        for (int error : new int[]{AudioTrack.ERROR_DEAD_OBJECT, AudioTrack.ERROR_BAD_VALUE}) {
+            AudioTrack.reset(0);
+            AtomicReference<String> failure = new AtomicReference<>();
+            try (AudioPlayer player = new AudioPlayer(failure::set)) {
+                AudioTrack.gate.countDown();
+                if (error == AudioTrack.ERROR_BAD_VALUE) {
+                    player.offer(packet(1), false);
+                    await(() -> AudioTrack.plays == 1);
+                }
+                AudioTrack.nextError = error;
+                player.offer(packet(2), false);
+                await(() -> failure.get() != null);
+                check(AudioTrack.builds == 1 && failure.get().contains(Integer.toString(error)),
+                        "initial dead object and other negative writes stay fatal");
+            }
+            check(AudioTrack.releases == 1, "fatal initial track released");
+        }
+        AudioTrack.reset(0);
+        AudioTrack.failReplacement = true;
+        AtomicReference<String> failure = new AtomicReference<>();
+        try (AudioPlayer player = new AudioPlayer(failure::set)) {
+            AudioTrack.gate.countDown();
+            player.offer(packet(1), false);
+            await(() -> AudioTrack.plays == 1);
+            AudioTrack.nextError = AudioTrack.ERROR_DEAD_OBJECT;
+            player.offer(packet(2), false);
+            await(() -> failure.get() != null);
+            check(failure.get().contains("AudioTrack 重建失败"), "replacement failure stays visible");
+        }
+        check(AudioTrack.builds == 2 && AudioTrack.releases == 2, "failed replacement also released");
+    }
+
+    private static void stopDuringReplacement() throws Exception {
+        AudioTrack.reset(0);
+        AudioTrack.replacementGate = new CountDownLatch(1);
+        AtomicReference<String> failure = new AtomicReference<>();
+        try (AudioPlayer player = new AudioPlayer(failure::set)) {
+            AudioTrack.gate.countDown();
+            player.offer(packet(1), false);
+            await(() -> AudioTrack.plays == 1);
+            AudioTrack.nextError = AudioTrack.ERROR_DEAD_OBJECT;
+            player.offer(packet(2), false);
+            await(() -> AudioTrack.builds == 2);
+            player.stop();
+            player.offer(packet(3), false);
+            AudioTrack.replacementGate.countDown();
+        } finally { AudioTrack.replacementGate.countDown(); }
+        check(AudioTrack.releases == 2 && AudioTrack.plays == 1 && failure.get() == null,
+                "Stop suppresses playback and errors, still releases a late native open");
+    }
+
     public static void main(String[] args) throws Exception {
         overflow();
         expiration();
@@ -165,6 +252,9 @@ public final class AudioPlayerCheck {
         underrunRecovery();
         stalledStartupRecovery();
         firmwareMinimum();
+        replaceDeadTrack();
+        fatalWritesAndFailedReplacement();
+        stopDuringReplacement();
         System.out.println("AudioPlayer mocked playback checks passed: " + checks);
     }
 }
