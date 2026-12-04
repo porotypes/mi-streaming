@@ -18,6 +18,82 @@
 
 每次桌面启动的服务日志单独保存在状态目录的 `desktop-host-*.log`；重复启动不会覆盖另一个实例的日志。日志可能包含本机配对口令，诊断报告或分发包不应直接附带这些日志。
 
+## 电视连不上，先查当前监听程序
+
+电视通过 TCP 连接电脑的推流服务（默认 **47990**），与电脑连接电视的 ADB 方向相反。ADB 能装 APK、电视保留了配对口令，都不能证明这条连接可用。
+
+Windows 的程序规则使用完整路径。单文件版组件目录会随安装包哈希变化，但配对状态继续保留；目录版如果搬了位置，也会出现路径变化。
+
+| 运行方式 | 推流程序通常在哪里 |
+| --- | --- |
+| 源码构建 | 仓库的 `artifacts/mi-stream-host.exe`，也是 `scripts/firewall.ps1` 的目标 |
+| ZIP / 目录包 | 解压目录的 `mi-stream-host.exe`，与桌面程序同级 |
+| 单文件包 | `%LOCALAPPDATA%\MiStreaming\packages\<包哈希>\mi-stream-host.exe`，不是外层 `MiStreaming.exe` |
+
+保持当前桌面端打开，在 Windows PowerShell 粘贴下方命令。若改过串流端口，先改第一行。它只读取指定 TCP 端口的监听进程，以及活动策略中名为 `Mi Streaming LAN Control` 的可选项目规则；没有网络探测或防火墙修改。
+
+```powershell
+$port = 47990
+& {
+    function Read-Entries($query) {
+        try { & $query }
+        catch {
+            if ($_.CategoryInfo.Category -ne 'ObjectNotFound' -or
+                $_.FullyQualifiedErrorId -notlike 'CmdletizationQuery_NotFound*') { throw }
+        }
+    }
+
+    $listeners = @(Read-Entries {
+        Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction Stop
+    })
+    if ($listeners.Count -eq 0) { "No local TCP listener on port $port."; return }
+
+    $owners = @(foreach ($entry in $listeners) {
+        $process = Get-Process -Id $entry.OwningProcess -ErrorAction SilentlyContinue
+        [pscustomobject]@{
+            ListenAddress = $entry.LocalAddress
+            Port = $entry.LocalPort
+            OwnerPid = $entry.OwningProcess
+            Process = $process.ProcessName
+            HostProgram = if ($process.ProcessName -ieq 'mi-stream-host') { $process.Path }
+        }
+    })
+    $owners | Format-List
+    if (-not ($owners | Where-Object HostProgram)) {
+        'No readable mi-stream-host.exe path for this listener. Check the port and the running app.'
+        return
+    }
+
+    $rules = @(Read-Entries {
+        Get-NetFirewallRule -PolicyStore ActiveStore -DisplayName 'Mi Streaming LAN Control' -ErrorAction Stop
+    })
+    if ($rules.Count -eq 0) { 'Named Mi Streaming rule not found in ActiveStore.'; return }
+    foreach ($rule in $rules) {
+        $program = ($rule | Get-NetFirewallApplicationFilter -ErrorAction Stop).Program
+        $ports = $rule | Get-NetFirewallPortFilter -ErrorAction Stop
+        $scope = $rule | Get-NetFirewallAddressFilter -ErrorAction Stop
+        [pscustomobject]@{
+            RuleProgram = $program
+            MatchingOwnerPid = ($owners | Where-Object { $_.HostProgram -and $_.HostProgram -ieq $program }).OwnerPid
+            RuleLocalPort = $ports.LocalPort
+            Protocol = $ports.Protocol
+            Enabled = $rule.Enabled
+            Direction = $rule.Direction
+            Action = $rule.Action
+            Profile = $rule.Profile
+            RemoteAddress = $scope.RemoteAddress
+        } | Format-List
+    }
+}
+```
+
+- **没有监听，或监听程序不是 `mi-stream-host`**：先核对电视填写的串流端口、桌面端是否仍在运行。只监听 `127.0.0.1` 或 `::1` 时，电视不能通过局域网使用这处监听。
+- **有当前主机，但规则指向旧哈希目录或其他安装位置**：旧路径的程序规则不适用于当前主机。只在可信的专用网络上考虑 Windows 对当前 `mi-stream-host.exe` 的提示，或请管理员核对当前程序及 TCP 端口。不要关闭防火墙或向公网开放端口。
+- **路径一致**：`MatchingOwnerPid` 只表示规则路径与监听进程匹配。还需核对 TCP（或编号 6）、正确的本地端口、启用、入站、允许、专用网络和本地子网设置。
+- **没有同名规则或查询报错**：缺少这条可选规则不等于被拦；访问拒绝或查询不可用也不等于没有规则。匹配也不是通行保证，其他策略可覆盖它。参见 [Microsoft 的规则优先级说明](https://learn.microsoft.com/en-us/windows/security/operating-system-security/network-security/windows-firewall/rules#rule-precedence-for-inbound-and-outbound-rules)。
+
+输出含本机地址和程序完整路径，仅在本机查看；反馈给别人时先隐去这些值。
+
 ## 显卡后端
 
 默认自动探测可用后端。需要指定 NVIDIA 时：

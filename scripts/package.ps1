@@ -104,6 +104,8 @@ For RTX 4070 Ti troubleshooting: mi-stream-host.exe --encoder nvenc doctor
 The TV APK is signed with an Android debug key for local testing.
 No saved token, TV address, logs or capture files are included in this package.
 Runtime configuration is generated locally on first use.
+If the TV stops connecting after an upgrade or move, see the read-only
+listener and Windows Firewall checks in docs/desktop.md.
 See README.md, THIRD_PARTY.md, docs/desktop.md and docs/validation.md for details.
 '@ | Set-Content -LiteralPath (Join-Path $destination 'START-HERE.txt') -Encoding UTF8
 

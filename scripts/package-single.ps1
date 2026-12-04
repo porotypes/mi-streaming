@@ -35,6 +35,8 @@ Components are unpacked automatically under %LOCALAPPDATA%\MiStreaming\packages.
 Settings, pairing token and WebView data are stored in %LOCALAPPDATA%\MiStreaming\state.
 Replacing the EXE preserves those settings. No saved user settings are bundled.
 First TV connection still requires the TV to authorize that computer's ADB key.
+If the TV stops connecting after an upgrade or move, see the read-only
+listener and Windows Firewall checks in docs/desktop.md.
 See THIRD_PARTY.md and tools/webview2/MICROSOFT-WEBVIEW2-LICENSE.html for notices.
 Microsoft SmartScreen defaults remain enabled; see the accompanying privacy notice.
 '@ | Set-Content -LiteralPath (Join-Path $payload 'START-HERE.txt') -Encoding UTF8
