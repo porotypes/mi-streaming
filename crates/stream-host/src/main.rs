@@ -16,13 +16,13 @@ use std::{
     io::{Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
 };
-use stream_protocol::{Frame, Kind, NutAccessUnitParser, write_packets};
+use stream_protocol::{Frame, Kind, write_packets};
 
 fn random_u64() -> Result<u64> {
     let mut b = [0u8; 8];
@@ -275,18 +275,6 @@ fn client(
     result
 }
 
-struct Capture {
-    child: Arc<Mutex<std::process::Child>>,
-}
-impl Drop for Capture {
-    fn drop(&mut self) {
-        if let Ok(mut c) = self.child.lock() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-    }
-}
-
 fn run_session(
     lines: &mut Lines,
     peer: SocketAddr,
@@ -305,12 +293,25 @@ fn run_session(
     socket2::SockRef::from(&udp).set_send_buffer_size(256 * 1024)?;
     let udp = Arc::new(udp);
     let _display = display::RefreshGuard::acquire(cli, s.fps)?;
-    let mut child = encoder::spawn(cli, s)?;
-    let mut stdout = child.stdout.take().context("FFmpeg stdout")?;
-    let stderr = child.stderr.take().context("FFmpeg stderr")?;
-    let capture = Capture {
-        child: Arc::new(Mutex::new(child)),
+    let experimental = cli.reuse_encoder_on_start && !s.audio;
+    let (capture, mut input) = if experimental {
+        encoder::spawn_reusing_probe(cli, s, || shutdown.load(Ordering::Relaxed))?
+    } else {
+        encoder::spawn(cli, s)?
     };
+    let started = json!({"type":"started","session_id":format!("{session_id:016x}"),"width":s.width,"height":s.height,"fps":s.fps,"bitrate_mbps":s.bitrate_mbps,"audio":s.audio,"audio_rate":48000,"audio_channels":2});
+    if experimental {
+        // Publish the session before allowing any prepared video onto UDP.
+        anyhow::ensure!(
+            !shutdown.load(Ordering::Relaxed),
+            "Encoder startup cancelled"
+        );
+        lines.send(started.clone())?;
+    }
+    // Give the validated IDR directly to the pacer, so work scheduled on the
+    // pipe reader cannot evict this picture before the sender claims it.
+    let first = input.pending.next();
+    let stderr_tail = capture.stderr_tail.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let epoch = Instant::now();
     let audio_handle = if s.audio {
@@ -335,20 +336,6 @@ fn run_session(
     } else {
         None
     };
-    let stderr_tail = Arc::new(Mutex::new(String::new()));
-    let tail = stderr_tail.clone();
-    let log_thread = thread::spawn(move || {
-        use std::io::BufRead;
-        for l in std::io::BufReader::new(stderr)
-            .lines()
-            .map_while(std::result::Result::ok)
-        {
-            eprintln!("FFmpeg: {l}");
-            if let Ok(mut t) = tail.lock() {
-                *t = l.chars().take(512).collect();
-            }
-        }
-    });
     let last_frame = Arc::new(AtomicU64::new(0));
     let frames = Arc::new(AtomicU64::new(0));
     let bytes = Arc::new(AtomicU64::new(0));
@@ -358,28 +345,30 @@ fn run_session(
     // by blocking the small OS stdout pipe behind a large keyframe.
     let video = thread::spawn(move || -> Result<()> {
         let result = (|| {
-            let mut parser = NutAccessUnitParser::new();
             let mut b = [0u8; 64 * 1024];
-            let mut id = 0u32;
+            let mut id = u32::from(experimental);
+            let mut enqueue = |au: stream_protocol::AccessUnit| {
+                capture_queue.push(Frame {
+                    kind: Kind::Video,
+                    session_id,
+                    frame_id: id,
+                    pts_us: epoch.elapsed().as_micros() as u64,
+                    keyframe: au.keyframe,
+                    data: au.data,
+                });
+                id = id.wrapping_add(1);
+                alive.store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
+            };
+            for au in input.pending {
+                enqueue(au);
+            }
             while !stop_video.load(Ordering::Relaxed) {
-                let n = stdout.read(&mut b).context("Read encoded HEVC")?;
+                let n = input.stdout.read(&mut b).context("Read encoded HEVC")?;
                 if n == 0 {
                     bail!("Encoder exited");
                 }
-                for au in parser
-                    .push(&b[..n])
-                    .map_err(|e| anyhow::anyhow!("HEVC parser: {e}"))?
-                {
-                    capture_queue.push(Frame {
-                        kind: Kind::Video,
-                        session_id,
-                        frame_id: id,
-                        pts_us: epoch.elapsed().as_micros() as u64,
-                        keyframe: au.keyframe,
-                        data: au.data,
-                    });
-                    id = id.wrapping_add(1);
-                    alive.store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
+                for au in input.parser.push(&b[..n]).context("HEVC parser")? {
+                    enqueue(au);
                 }
             }
             Ok(())
@@ -397,7 +386,15 @@ fn run_session(
     let pace = cli.pace_mbps;
     let sender = thread::spawn(move || -> Result<()> {
         let mut pacer = Pacer::new(pace);
-        while let Some(f) = send_queue.pop() {
+        let mut first = first.map(|au| Frame {
+            kind: Kind::Video,
+            session_id,
+            frame_id: 0,
+            pts_us: 0,
+            keyframe: au.keyframe,
+            data: au.data,
+        });
+        while let Some(f) = first.take().or_else(|| send_queue.pop()) {
             if stop_send.load(Ordering::Relaxed) {
                 break;
             }
@@ -418,7 +415,9 @@ fn run_session(
     });
     // From this point all exit paths converge on teardown, including TCP write errors.
     let result = (|| -> Result<()> {
-        lines.send(json!({"type":"started","session_id":format!("{session_id:016x}"),"width":s.width,"height":s.height,"fps":s.fps,"bitrate_mbps":s.bitrate_mbps,"audio":s.audio,"audio_rate":48000,"audio_channels":2}))?;
+        if !experimental {
+            lines.send(started)?;
+        }
         println!(
             "Streaming to {peer}: {}x{}@{} {} Mbps audio={}",
             s.width, s.height, s.fps, s.bitrate_mbps, s.audio
@@ -489,7 +488,6 @@ fn run_session(
             _ => {}
         }
     }
-    let _ = log_thread.join();
     println!("Session {peer} ended");
     result?;
     if let Err(e) = sender_result {

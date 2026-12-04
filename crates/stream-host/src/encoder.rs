@@ -2,14 +2,14 @@ use crate::config::{Cli, Encoder, Start};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use std::{
-    io::Read,
+    io::{BufRead, Read},
     path::Path,
-    process::{Child, Command, Stdio},
-    sync::Mutex,
+    process::{Child, ChildStdout, Command, Stdio},
+    sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
-use stream_protocol::NutAccessUnitParser;
+use stream_protocol::{AccessUnit, NutAccessUnitParser};
 
 #[derive(Clone, Default, Serialize)]
 pub struct EncoderStatus {
@@ -183,8 +183,13 @@ pub fn probe(cli: &Cli, s: &Start) -> Result<Encoder> {
     let result = select_encoder(cli.encoder, |encoder| {
         probe_one(cli, s, encoder, 3, Duration::from_secs(2))
     });
+    record_probe(&result);
+    result
+}
+
+fn record_probe(result: &Result<Encoder>) {
     if let Ok(mut status) = STATUS.lock() {
-        *status = match &result {
+        *status = match result {
             Ok(encoder) => EncoderStatus {
                 selected: Some(*encoder),
                 error: None,
@@ -195,7 +200,6 @@ pub fn probe(cli: &Cli, s: &Start) -> Result<Encoder> {
             },
         };
     }
-    result
 }
 
 fn select_encoder(
@@ -305,10 +309,7 @@ fn check_bitstream(output: &[u8], expected_frames: usize) -> Result<()> {
             &[35][..]
         } {
             ensure!(
-                frame
-                    .data
-                    .windows(5)
-                    .any(|w| w[..3] == [0, 0, 1] && (w[3] >> 1) & 63 == nal),
+                contains_nal(frame, nal),
                 "Probe frame missing repeated HEVC parameter set or access-unit delimiter (NAL {nal})"
             );
         }
@@ -316,16 +317,196 @@ fn check_bitstream(output: &[u8], expected_frames: usize) -> Result<()> {
     Ok(())
 }
 
-pub fn spawn(cli: &Cli, s: &Start) -> Result<Child> {
+fn contains_nal(frame: &AccessUnit, nal: u8) -> bool {
+    frame
+        .data
+        .windows(5)
+        .any(|w| w[..3] == [0, 0, 1] && (w[3] >> 1) & 63 == nal)
+}
+
+pub struct VideoInput {
+    pub stdout: ChildStdout,
+    pub parser: NutAccessUnitParser,
+    pub pending: std::vec::IntoIter<AccessUnit>,
+}
+
+pub struct RunningEncoder {
+    child: Child,
+    log_thread: Option<thread::JoinHandle<()>>,
+    pub stderr_tail: Arc<Mutex<String>>,
+}
+
+impl Drop for RunningEncoder {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(reader) = self.log_thread.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+impl RunningEncoder {
+    fn launch(cli: &Cli, s: &Start, encoder: Encoder) -> Result<(Self, VideoInput)> {
+        let child = command(&cli.ffmpeg)
+            .args(args(cli, s, encoder)?)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("Start FFmpeg; run scripts/setup-ffmpeg.ps1 first or specify --ffmpeg")?;
+        let stderr_tail = Arc::new(Mutex::new(String::new()));
+        let mut running = Self {
+            child,
+            log_thread: None,
+            stderr_tail,
+        };
+        let stdout = running.child.stdout.take().context("FFmpeg stdout")?;
+        let stderr = running.child.stderr.take().context("FFmpeg stderr")?;
+        let tail = running.stderr_tail.clone();
+        running.log_thread = Some(thread::spawn(move || {
+            // Limit a diagnostic line even if FFmpeg never sends a newline.
+            let mut reader = std::io::BufReader::new(stderr);
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                match reader.by_ref().take(512).read_until(b'\n', &mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let message = String::from_utf8_lossy(&line);
+                        let message = message.trim_end();
+                        eprintln!("FFmpeg: {message}");
+                        if let Ok(mut t) = tail.lock() {
+                            *t = message.to_owned();
+                        }
+                    }
+                }
+            }
+        }));
+        Ok((
+            running,
+            VideoInput {
+                stdout,
+                parser: NutAccessUnitParser::new(),
+                pending: Vec::new().into_iter(),
+            },
+        ))
+    }
+}
+
+pub fn spawn(cli: &Cli, s: &Start) -> Result<(RunningEncoder, VideoInput)> {
     let encoder = probe(cli, s)?;
     eprintln!("Selected {} after hardware encode probe", encoder.label());
-    command(&cli.ffmpeg)
-        .args(args(cli, s, encoder)?)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("Start FFmpeg; run scripts/setup-ffmpeg.ps1 first or specify --ffmpeg")
+    RunningEncoder::launch(cli, s, encoder)
+}
+
+fn read_ready(mut input: VideoInput) -> Result<VideoInput> {
+    // At most one read beyond the first AU. Carry the parser's partial next
+    // packet and every complete AU in that read rather than lose references.
+    let mut remaining: usize = 8 * 1024 * 1024;
+    let mut buffer = [0; 64 * 1024];
+    while remaining > 0 {
+        let limit = remaining.min(buffer.len());
+        let n = input
+            .stdout
+            .read(&mut buffer[..limit])
+            .context("Read startup HEVC")?;
+        ensure!(n != 0, "Encoder exited before the first decodable picture");
+        remaining -= n;
+        let batch = input
+            .parser
+            .push(&buffer[..n])
+            .context("Invalid startup HEVC/NUT")?;
+        if let Some(first) = batch.first() {
+            ensure!(
+                first.keyframe
+                    && [32, 33, 34, 35]
+                        .into_iter()
+                        .all(|nal| contains_nal(first, nal)),
+                "First HEVC picture lacks random access, VPS/SPS/PPS, or AUD"
+            );
+            input.pending = batch.into_iter();
+            return Ok(input);
+        }
+    }
+    bail!("First decodable picture exceeded the startup byte budget")
+}
+
+fn prepare_live(
+    cli: &Cli,
+    s: &Start,
+    encoder: Encoder,
+    cancelled: &impl Fn() -> bool,
+) -> Result<(RunningEncoder, VideoInput)> {
+    ensure!(!cancelled(), "Encoder startup cancelled");
+    let (mut running, input) = RunningEncoder::launch(cli, s, encoder)?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    let reader = thread::spawn(move || {
+        let _ = tx.send(read_ready(input));
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let result = loop {
+        if cancelled() {
+            break Err(anyhow::anyhow!("Encoder startup cancelled"));
+        }
+        if Instant::now() >= deadline {
+            break Err(anyhow::anyhow!(
+                "Timed out waiting for the first decodable picture"
+            ));
+        }
+        match rx.recv_timeout(Duration::from_millis(10)) {
+            Ok(result) => break result,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                break Err(anyhow::anyhow!("Startup reader failed"));
+            }
+        }
+    };
+    let result = result.and_then(|ready| {
+        ensure!(!cancelled(), "Encoder startup cancelled");
+        ensure!(
+            running.child.try_wait()?.is_none(),
+            "Encoder exited during startup"
+        );
+        Ok(ready)
+    });
+    match result {
+        Ok(ready) => {
+            let _ = reader.join();
+            Ok((running, ready))
+        }
+        Err(error) => {
+            let stderr_tail = running.stderr_tail.clone();
+            drop(running); // kill/reap first, waking the bounded stdout reader
+            let _ = reader.join();
+            let tail = stderr_tail.lock().unwrap();
+            if tail.is_empty() {
+                Err(error)
+            } else {
+                Err(error.context(tail.clone()))
+            }
+        }
+    }
+}
+
+pub fn spawn_reusing_probe(
+    cli: &Cli,
+    s: &Start,
+    cancelled: impl Fn() -> bool,
+) -> Result<(RunningEncoder, VideoInput)> {
+    let mut live = None;
+    let result = select_encoder(cli.encoder, |encoder| {
+        live = Some(prepare_live(cli, s, encoder, &cancelled)?);
+        Ok(())
+    });
+    ensure!(!cancelled(), "Encoder startup cancelled");
+    record_probe(&result);
+    let encoder = result?;
+    eprintln!(
+        "Selected {} after validating the live encoder's first picture",
+        encoder.label()
+    );
+    live.context("Missing prepared encoder")
 }
 
 pub fn command(path: &Path) -> Command {

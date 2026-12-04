@@ -39,6 +39,9 @@ pub struct Cli {
     /// Synthetic test source instead of desktop, still uses hardware encoding
     #[arg(long, global = true)]
     pub test_pattern: bool,
+    /// Experimental: reuse the validated encoder for audio-off sessions only
+    #[arg(long, global = true)]
+    pub reuse_encoder_on_start: bool,
     /// Local React control-panel HTTP port (loopback only)
     #[arg(long, default_value_t = 47989, global = true)]
     pub ui_port: u16,
