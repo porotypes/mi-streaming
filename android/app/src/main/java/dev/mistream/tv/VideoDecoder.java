@@ -8,10 +8,17 @@ import android.os.Handler;
 import android.os.HandlerThread;
 import android.util.Log;
 import android.view.Surface;
+import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CancellationException;
+import java.util.function.BooleanSupplier;
 
 /** A single codec-owning worker with a two-access-unit input queue. */
 final class VideoDecoder implements AutoCloseable {
@@ -64,11 +71,68 @@ final class VideoDecoder implements AutoCloseable {
     volatile int outputWidth, outputHeight;
     final String codecName;
 
-    VideoDecoder(Surface surface, int width, int height, int fps, Listener listener) throws Exception {
+    VideoDecoder(Surface surface, int width, int height, int fps, BooleanSupplier sessionRunning,
+                 Listener listener) throws Exception {
         this.listener = listener;
-        codecName = chooseDecoder(width, height, fps);
-        codec = MediaCodec.createByCodecName(codecName);
+        checkStartup(surface, sessionRunning);
+        List<MediaCodecInfo> candidates = decoderCandidates(width, height, fps);
+        if (candidates.isEmpty())
+            throw new IllegalStateException("电视未声明支持 " + width + "×" + height + " / " + fps + " fps HEVC 硬解，请尝试 1080p60");
+
+        MediaCodec started = null;
+        String picked = null;
+        Set<String> attempted = new HashSet<>();
+        IOException failure = new IOException("电视声明支持 " + width + "×" + height + " / " + fps + " fps，但 HEVC 硬解启动失败");
+        for (MediaCodecInfo candidate : candidates) {
+            if (attempted.size() == 2) break;
+            if (!attempted.add(candidate.getCanonicalName())) continue;
+            checkStartup(surface, sessionRunning);
+            String name = candidate.getName();
+            try {
+                started = startCodec(name, surface, width, height, fps, sessionRunning);
+                picked = name;
+                if (attempted.size() > 1) Log.i("MiStreamLatency", "HEVC fallback started: " + name);
+                break;
+            } catch (IOException | MediaCodec.CodecException error) {
+                checkStartup(surface, sessionRunning);
+                Log.w("MiStreamLatency", "HEVC startup failed: " + name, error);
+                failure.addSuppressed(error);
+                if (error instanceof MediaCodec.CodecException) {
+                    MediaCodec.CodecException codecError = (MediaCodec.CodecException) error;
+                    if (codecError.isTransient() || codecError.getErrorCode() == MediaCodec.CodecException.ERROR_INSUFFICIENT_RESOURCE
+                            || codecError.getErrorCode() == MediaCodec.CodecException.ERROR_RECLAIMED) break;
+                }
+            }
+        }
+        if (started == null) throw failure;
+        codec = started;
+        codecName = picked;
         try {
+            checkStartup(surface, sessionRunning);
+            renderThread.start();
+            try {
+                codec.setOnFrameRenderedListener((ignored, pts, renderedNs) -> recordRendered(pts, renderedNs),
+                        new Handler(renderThread.getLooper()));
+            } catch (RuntimeException unsupported) {
+                // Timing is diagnostic only. A firmware listener failure must not prevent playback.
+                Log.w("MiStreamLatency", "Surface timing listener unavailable", unsupported);
+                renderThread.quitSafely();
+            }
+            checkStartup(surface, sessionRunning);
+            worker = new Thread(this::run, "mi-hevc-decode");
+            worker.start();
+        } catch (RuntimeException ex) {
+            try { releaseOnStartupFailure(codec, ex); }
+            finally { renderThread.quitSafely(); }
+            throw ex;
+        }
+    }
+
+    private static MediaCodec startCodec(String name, Surface surface, int width, int height, int fps,
+                                          BooleanSupplier sessionRunning) throws IOException {
+        MediaCodec codec = MediaCodec.createByCodecName(name);
+        try {
+            checkStartup(surface, sessionRunning);
             MediaFormat format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, width, height);
             format.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
             format.setInteger(MediaFormat.KEY_PRIORITY, 0);
@@ -79,23 +143,32 @@ final class VideoDecoder implements AutoCloseable {
                     .isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency))
                 format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
             codec.configure(format, surface, null, 0);
-            renderThread.start();
-            try {
-                codec.setOnFrameRenderedListener((ignored, pts, renderedNs) -> recordRendered(pts, renderedNs),
-                        new Handler(renderThread.getLooper()));
-            } catch (RuntimeException unsupported) {
-                // Timing is diagnostic only. A firmware listener failure must not prevent playback.
-                Log.w("MiStreamLatency", "Surface timing listener unavailable", unsupported);
-                renderThread.quitSafely();
-            }
+            checkStartup(surface, sessionRunning);
             codec.start();
-        } catch (Exception ex) { codec.release(); renderThread.quitSafely(); throw ex; }
-        worker = new Thread(this::run, "mi-hevc-decode");
-        worker.start();
+            return codec;
+        } catch (RuntimeException error) {
+            releaseOnStartupFailure(codec, error);
+            throw error;
+        }
     }
 
-    static String chooseDecoder(int width, int height, int fps) throws Exception {
-        String fallback = null;
+    private static void releaseOnStartupFailure(MediaCodec codec, RuntimeException cause) {
+        try { codec.release(); }
+        catch (RuntimeException releaseError) {
+            // Don't acquire a second decoder if we couldn't release the first one.
+            IllegalStateException failure = new IllegalStateException("电视 HEVC 解码器无法释放", cause);
+            failure.addSuppressed(releaseError);
+            throw failure;
+        }
+    }
+
+    static void checkStartup(Surface surface, BooleanSupplier sessionRunning) {
+        if (!sessionRunning.getAsBoolean()) throw new CancellationException();
+        if (!surface.isValid()) throw new IllegalStateException("电视显示表面已失效，请重新开始串流");
+    }
+
+    private static List<MediaCodecInfo> decoderCandidates(int width, int height, int fps) {
+        List<MediaCodecInfo> preferred = new ArrayList<>(), regular = new ArrayList<>();
         for (MediaCodecInfo info : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
             if (info.isEncoder() || !info.isHardwareAccelerated()) continue;
             for (String type : info.getSupportedTypes()) {
@@ -104,14 +177,15 @@ final class VideoDecoder implements AutoCloseable {
                     MediaCodecInfo.CodecCapabilities capabilities = info.getCapabilitiesForType(type);
                     MediaCodecInfo.VideoCapabilities caps = capabilities.getVideoCapabilities();
                     if (caps == null || !caps.areSizeAndRateSupported(width, height, fps)) continue;
-                    if (fallback == null) fallback = info.getName();
-                    if (android.os.Build.VERSION.SDK_INT >= 30 && capabilities
-                            .isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)) return info.getName();
+                    boolean lowLatency = android.os.Build.VERSION.SDK_INT >= 30 && capabilities
+                            .isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency);
+                    (lowLatency ? preferred : regular).add(info);
+                    break;
                 } catch (IllegalArgumentException ignored) { }
             }
         }
-        if (fallback != null) return fallback;
-        throw new IllegalStateException("电视未声明支持 " + width + "×" + height + " / " + fps + " fps HEVC 硬解，请尝试 1080p60");
+        preferred.addAll(regular);
+        return preferred;
     }
 
     synchronized void gap() {

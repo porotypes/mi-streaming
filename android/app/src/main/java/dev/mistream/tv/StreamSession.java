@@ -14,6 +14,7 @@ import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
+import java.util.function.BooleanSupplier;
 
 final class StreamSession implements AutoCloseable {
     interface Listener {
@@ -65,16 +66,19 @@ final class StreamSession implements AutoCloseable {
             udpSocket.setSoTimeout(5);
             // Firmware codec initialization can take hundreds of ms. Finish it before asking
             // the PC to start capture, otherwise the first I-frame overflows the UDP socket.
-            VideoDecoder video = new VideoDecoder(surface, config.width, config.height, 60, this::fail);
+            BooleanSupplier sessionRunning = () -> running;
+            VideoDecoder video = new VideoDecoder(surface, config.width, config.height, 60, sessionRunning, this::fail);
             decoder = video;
+            VideoDecoder.checkStartup(surface, sessionRunning);
             if (config.audio) audio = new AudioPlayer(this::fail);
-            if (!running) return;
+            VideoDecoder.checkStartup(surface, sessionRunning);
             Socket socket = new Socket(); tcp = socket;
             if (!running) return;
             socket.connect(new InetSocketAddress(address, config.port), 5000);
             socket.setTcpNoDelay(true); socket.setSoTimeout(5000);
             OutputStream output = socket.getOutputStream();
             Lines lines = new Lines(socket.getInputStream());
+            VideoDecoder.checkStartup(surface, sessionRunning);
             send(output, new JSONObject().put("type", "start").put("token", config.token)
                     .put("udp_port", udpSocket.getLocalPort()).put("width", config.width).put("height", config.height)
                     .put("fps", 60).put("bitrate_mbps", config.bitrate).put("audio", config.audio));
