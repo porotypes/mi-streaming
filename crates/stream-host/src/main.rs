@@ -58,6 +58,7 @@ fn main() -> Result<()> {
         }
     }
     let cli = Arc::new(Cli::parse());
+    cli.validate_capture_options()?;
     // Reject an invalid override even for doctor or a caller-supplied token.
     state_dir::current()?;
     if let Err(error) = display::recover() {

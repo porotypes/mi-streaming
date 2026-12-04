@@ -24,6 +24,9 @@ pub struct Cli {
     /// Hardware encoder; auto verifies a real encode before choosing NVENC or AMF
     #[arg(long, value_enum, default_value_t = Encoder::Auto, global = true)]
     pub encoder: Encoder,
+    /// Experimental: keep the entire desktop proportional; requires --encoder nvenc
+    #[arg(long, global = true, conflicts_with = "test_pattern")]
+    pub fit_desktop: bool,
     /// Display output index on the capture GPU (0..8)
     #[arg(long, default_value_t = 0, global = true)]
     pub monitor: u32,
@@ -45,6 +48,15 @@ pub struct Cli {
     /// Keep the control panel available without opening the browser
     #[arg(long, global = true)]
     pub no_browser: bool,
+}
+
+impl Cli {
+    pub fn validate_capture_options(&self) -> Result<()> {
+        if self.fit_desktop && self.encoder != Encoder::Nvenc {
+            bail!("--fit-desktop requires explicit --encoder nvenc");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]

@@ -26,8 +26,31 @@ pub fn status() -> EncoderStatus {
     STATUS.lock().map(|s| s.clone()).unwrap_or_default()
 }
 
+fn nvenc_desktop_filter(cli: &Cli, start: &Start) -> String {
+    let (monitor, fps, w, h) = (cli.monitor, start.fps, start.width, start.height);
+    let mut graph = format!(
+        "ddagrab=output_idx={monitor}:framerate={fps}:draw_mouse=1:output_fmt=bgra:dup_frames=1,hwdownload,format=bgra,scale={w}:{h}:flags=bilinear:in_range=full:out_range=tv:out_color_matrix=bt709"
+    );
+    if cli.fit_desktop {
+        graph.push_str(":force_original_aspect_ratio=decrease:force_divisible_by=2:reset_sar=1");
+        // Center to the nearest even origin for 4:2:0. The outgoing raster
+        // and encoder configuration stay unchanged, including on 16:9 capture.
+        graph.push_str(&format!(
+            ",format=nv12,pad={w}:{h}:trunc((ow-iw)/4)*2:trunc((oh-ih)/4)*2:black,format=nv12"
+        ));
+    } else {
+        graph.push_str(",format=nv12");
+    }
+    graph
+}
+
 pub fn args(cli: &Cli, s: &Start, encoder: Encoder) -> Result<Vec<String>> {
     s.validate()?;
+    cli.validate_capture_options()?;
+    ensure!(
+        !cli.fit_desktop || encoder == Encoder::Nvenc,
+        "--fit-desktop cannot use an alternate encoder"
+    );
     ensure!(
         encoder != Encoder::Auto,
         "Resolve auto encoder before constructing FFmpeg arguments"
@@ -73,9 +96,12 @@ pub fn args(cli: &Cli, s: &Start, encoder: Encoder) -> Result<Vec<String>> {
         // This path uses CPU conversion (not a zero-copy GPU scaling claim).
         // FFmpeg 9's scale_d3d11 currently lacks explicit color-space/range controls.
         a.extend([
-            "-init_hw_device".into(), format!("d3d11va=cap:{}", cli.adapter),
-            "-filter_hw_device".into(), "cap".into(), "-filter_complex".into(),
-            format!("ddagrab=output_idx={}:framerate={}:draw_mouse=1:output_fmt=bgra:dup_frames=1,hwdownload,format=bgra,scale={}:{}:flags=bilinear:in_range=full:out_range=tv:out_color_matrix=bt709,format=nv12", cli.monitor, s.fps, s.width, s.height),
+            "-init_hw_device".into(),
+            format!("d3d11va=cap:{}", cli.adapter),
+            "-filter_hw_device".into(),
+            "cap".into(),
+            "-filter_complex".into(),
+            nvenc_desktop_filter(cli, s),
         ]);
     }
     let rate = s.bitrate_mbps * 1_000_000;
@@ -394,6 +420,40 @@ mod tests {
     }
     fn option<'a>(args: &'a [String], name: &str) -> &'a str {
         &args[args.iter().position(|s| s == name).unwrap() + 1]
+    }
+
+    #[test]
+    fn desktop_fit_is_explicit_nvenc_only_and_does_not_change_other_args() {
+        for vendor in ["auto", "amf"] {
+            let invalid = Cli::parse_from(["host", "--fit-desktop", "--encoder", vendor]);
+            assert!(invalid.validate_capture_options().is_err());
+        }
+        assert!(Cli::try_parse_from(["host", "--fit-desktop", "--test-pattern"]).is_err());
+        let ordinary = Cli::parse_from(["host", "--encoder", "nvenc"]);
+        let fit = Cli::parse_from(["host", "--encoder", "nvenc", "--fit-desktop"]);
+        for (w, h) in [(1280, 720), (1920, 1080), (2560, 1440)] {
+            let s = Start {
+                width: w,
+                height: h,
+                ..start()
+            };
+            let base = args(&ordinary, &s, Encoder::Nvenc).unwrap();
+            let mut fitted = args(&fit, &s, Encoder::Nvenc).unwrap();
+            let graph = fitted.iter().position(|x| x == "-filter_complex").unwrap() + 1;
+            let expected = format!(
+                "ddagrab=output_idx=0:framerate=60:draw_mouse=1:output_fmt=bgra:dup_frames=1,hwdownload,format=bgra,scale={w}:{h}:flags=bilinear:in_range=full:out_range=tv:out_color_matrix=bt709"
+            );
+            assert_eq!(base[graph], format!("{expected},format=nv12"));
+            assert_eq!(
+                fitted[graph],
+                format!(
+                    "{expected}:force_original_aspect_ratio=decrease:force_divisible_by=2:reset_sar=1,format=nv12,pad={w}:{h}:trunc((ow-iw)/4)*2:trunc((oh-ih)/4)*2:black,format=nv12"
+                )
+            );
+            fitted[graph] = base[graph].clone();
+            assert_eq!(base, fitted);
+        }
+        assert!(args(&fit, &start(), Encoder::Amf).is_err());
     }
 
     #[test]
