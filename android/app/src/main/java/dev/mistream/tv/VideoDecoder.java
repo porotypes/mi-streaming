@@ -278,6 +278,9 @@ final class VideoDecoder implements AutoCloseable {
 
     DecoderCounters.Snapshot counters() { return counters.snapshot(); }
 
+    boolean requestedLowLatency() { return requestedLowLatency; }
+    boolean workerStopped() { return !worker.isAlive(); }
+
     private void trackRelease(long pts, Long arrivalNs, long releaseNs, int codecGeneration) {
         synchronized (renderLock) {
             releasedInWindow++;
