@@ -39,7 +39,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private SurfaceView surface;
     private LinearLayout setup;
     private ScrollView setupLayer;
-    private TextView error, status, stats;
+    private TextView error, status, stats, pictureWarning;
     private EditText host, port, token;
     private Spinner resolution, bitrate, statsCorner;
     private CheckBox audio, statsEnabled;
@@ -51,6 +51,15 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private int provisioningGeneration;
     private boolean showStats;
     private boolean foreground, pendingAutoStart;
+    private VideoProgress.Stall shownStall = VideoProgress.Stall.NONE;
+    private final Runnable pictureTick = new Runnable() {
+        @Override public void run() {
+            StreamSession active = session;
+            if (active == null) return;
+            showPictureStall(active.pictureStall());
+            handler.postDelayed(this, 500);
+        }
+    };
     private final Runnable statsTick = new Runnable() {
         @Override public void run() {
             if (session != null) {
@@ -147,6 +156,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         stats = overlay("", 13); stats.setVisibility(View.GONE);
         FrameLayout.LayoutParams statsParams = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.START);
         statsParams.setMargins(dp(24), 0, dp(24), dp(24)); root.addView(stats, statsParams);
+        pictureWarning = overlay("", 15);
+        pictureWarning.setVisibility(View.GONE);
+        FrameLayout.LayoutParams warningParams = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        warningParams.setMargins(dp(24), 0, dp(24), dp(24)); root.addView(pictureWarning, warningParams);
         setContentView(root);
         if (host.getText().length() > 0 && token.getText().length() > 0) connect.requestFocus(); else host.requestFocus();
         applyProvisioning(getIntent());
@@ -240,6 +253,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         preferLowLatencyDisplay(true);
         handler.removeCallbacks(statsTick); handler.postDelayed(statsTick, 1000);
+        handler.removeCallbacks(pictureTick); handler.postDelayed(pictureTick, 500);
         session.start();
     }
 
@@ -253,8 +267,26 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         setupLayer.setVisibility(View.VISIBLE); status.setVisibility(View.GONE); stats.setVisibility(View.GONE);
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         preferLowLatencyDisplay(false);
+        handler.removeCallbacks(pictureTick); showPictureStall(VideoProgress.Stall.NONE);
         showError(message); connect.requestFocus();
     }
+    private void showPictureStall(VideoProgress.Stall stall) {
+        if (shownStall == stall) return;
+        shownStall = stall;
+        if (stall == VideoProgress.Stall.NONE) {
+            pictureWarning.setVisibility(View.GONE);
+            return;
+        }
+        int text = switch (stall) {
+            case NO_VIDEO -> R.string.stall_no_video;
+            case NO_ASSEMBLED_FRAME -> R.string.stall_no_frame;
+            case NO_SURFACE_SUBMISSION -> R.string.stall_no_submission;
+            case NONE -> throw new AssertionError();
+        };
+        pictureWarning.setText(text);
+        pictureWarning.setVisibility(View.VISIBLE);
+    }
+
     private void showError(String message) { error.setText(message); error.setTextColor(Color.rgb(244, 182, 133)); }
 
     private void preferLowLatencyDisplay(boolean streaming) {

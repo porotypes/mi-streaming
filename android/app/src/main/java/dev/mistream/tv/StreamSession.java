@@ -44,6 +44,7 @@ final class StreamSession implements AutoCloseable {
     private Thread receiver;
     private volatile long receivedBytes, invalidPackets;
     private volatile double networkRttMs = Double.NaN;
+    private final VideoProgress videoProgress = new VideoProgress();
     private final VideoPacketStats packetStats = new VideoPacketStats();
     private long previousBytes, previousFrames, previousStatsNs = System.nanoTime();
 
@@ -94,7 +95,10 @@ final class StreamSession implements AutoCloseable {
             if (audioEnabled && audio == null) throw new IOException("PC 未遵守静音请求");
             if (!audioEnabled && audio != null) { audio.close(); audio = null; }
             assembler = new VideoAssembler(new VideoAssembler.Sink() {
-                @Override public void frame(VideoAssembler.Frame frame) { video.offer(frame); }
+                @Override public void frame(VideoAssembler.Frame frame) {
+                    videoProgress.assembled(frame.receivedNs);
+                    video.offer(frame);
+                }
                 @Override public void gap() { video.gap(); }
             });
             jitter = new AudioJitter((bytes, discontinuity) -> {
@@ -149,7 +153,11 @@ final class StreamSession implements AutoCloseable {
                     Wire.Packet packet = Wire.parse(bytes, datagram.getLength(), session);
                     if (packet == null) { invalidPackets++; continue; }
                     lastMediaNs = now; receivedBytes += datagram.getLength();
-                    if (packet.kind == Wire.VIDEO) { packetStats.offer(packet, now); assembler.offer(packet, now); }
+                    if (packet.kind == Wire.VIDEO) {
+                        videoProgress.packet(now);
+                        packetStats.offer(packet, now);
+                        assembler.offer(packet, now);
+                    }
                     else if (audio != null) jitter.offer(packet, now);
                 } catch (SocketTimeoutException timeout) { now = System.nanoTime(); }
                 assembler.tick(now); jitter.tick(now); packetStats.tick(now);
@@ -159,6 +167,13 @@ final class StreamSession implements AutoCloseable {
     }
 
     private void fail(String message) { if (running) { failure = message; close(); } }
+
+    VideoProgress.Stall pictureStall() {
+        VideoDecoder video = decoder;
+        if (!running || video == null) return VideoProgress.Stall.NONE;
+        long submittedNs = video.lastSubmittedNs;
+        return videoProgress.stall(System.nanoTime(), submittedNs);
+    }
 
     String stats() {
         long now = System.nanoTime(), bytes = receivedBytes;

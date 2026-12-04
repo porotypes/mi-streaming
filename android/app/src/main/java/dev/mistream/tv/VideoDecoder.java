@@ -47,6 +47,7 @@ final class VideoDecoder implements AutoCloseable {
     }
     private final ArrayBlockingQueue<Work> queue = new ArrayBlockingQueue<>(2);
     private final MediaCodec codec;
+    volatile long lastSubmittedNs = VideoProgress.NEVER;
     private final Listener listener;
     private final Thread worker;
     private final HandlerThread renderThread = new HandlerThread("mi-render-timing");
@@ -217,7 +218,9 @@ final class VideoDecoder implements AutoCloseable {
             long releaseNs = System.nanoTime();
             trackRelease(latestPts, arrival, releaseNs, codecGeneration);
             codec.releaseOutputBuffer(latest, releaseNs);
-            if (arrival != null) decodeMs = (System.nanoTime() - arrival) / 1_000_000.0;
+            long submittedNs = System.nanoTime();
+            lastSubmittedNs = submittedNs;
+            if (arrival != null) decodeMs = (submittedNs - arrival) / 1_000_000.0;
             rendered++;
         }
     }

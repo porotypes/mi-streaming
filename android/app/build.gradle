@@ -25,6 +25,7 @@ tasks.register('compileProtocolTest', JavaCompile) {
     source = files('src/main/java/dev/mistream/tv/Wire.java', 'src/main/java/dev/mistream/tv/VideoAssembler.java', 'src/main/java/dev/mistream/tv/VideoPacketStats.java', 'src/main/java/dev/mistream/tv/AudioJitter.java', 'src/main/java/dev/mistream/tv/Provisioning.java', 'src/test/java/dev/mistream/tv/ProtocolTest.java')
     classpath = files()
     destinationDirectory = layout.buildDirectory.dir('protocol-test')
+    source 'src/main/java/dev/mistream/tv/VideoProgress.java'
     options.encoding = 'UTF-8'
     sourceCompatibility = '17'
     targetCompatibility = '17'

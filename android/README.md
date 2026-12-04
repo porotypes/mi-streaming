@@ -27,6 +27,8 @@ adb shell am start -n dev.mistream.tv/.MainActivity
 
 统计显示输出分辨率、目标与实际帧率、接收码率、网络往返 RTT、电视解码/队列延迟、视频分片丢包估计及 FEC 恢复等。RTT 使用控制连接心跳往返时间，不除以二冒充单向延迟；“电视解码/队列”从完整视频访问单元组装完成计时，到 `MediaCodec` 释放最新帧供显示为止。不包含 PC 捕获/编码、网络传输、实际显示扫描，也不等于端到端延迟。显示的 fps 为送交 Surface 渲染的频率。
 
+首帧提交后，若电视约 2 秒没有成功提交画面，会单独提示视频停在哪一步：近期没收到视频数据、收到数据但未组出可解码帧，或已组帧但未提交画面。即使隐藏统计也会提示，下一次提交后自动消失；不打断音频、不重连、不改画质。静止画面仍可持续提交，提交缓慢的情况看原有帧率统计。该提示不定位 Wi-Fi 故障，也不等同于面板实际显示。
+
 丢包率为本会话累计、FEC 恢复前的已观察视频帧数据分片估计：每帧等待 250 ms 接收乱序数据，重复包不重复计数，校验包不计入分母，FEC 恢复不会补记为收到的数据包。整帧所有包（含校验包）均未收到时，协议不能获知该帧分片数量，因此不纳入百分比；视频断续指标另行反映不能解码的中断。音频包和无效包不混入视频丢包率。
 
 ## 延迟与稳定性策略
@@ -41,7 +43,7 @@ adb shell am start -n dev.mistream.tv/.MainActivity
 
 ## 协议测试
 
-`:app:protocolTest` 不依赖测试框架或模拟器，覆盖 Rust 跨语言报文、FEC 任意单片丢失、短尾包、校验包先到、重复包、序号回绕、失帧后关键帧恢复、音频重排和无效输入边界。
+`:app:protocolTest` 不依赖测试框架或模拟器，覆盖 Rust 跨语言报文、FEC 任意单片丢失、短尾包、校验包先到、重复包、序号回绕、失帧后关键帧恢复、音频重排、画面停滞分段及无效输入边界。
 
 `:app:audioPlayerTest` 使用 `android/audio-test` 的独立 AudioTrack 替身，验证缓冲请求、拥塞清理、过时包、欠载回退和固件最低缓冲；替身不打入 APK，测试不能替代真机音频验证。
 
@@ -49,7 +51,7 @@ adb shell am start -n dev.mistream.tv/.MainActivity
 
 ```powershell
 New-Item -ItemType Directory -Force app/build/protocol-test | Out-Null
-javac -encoding UTF-8 -d app/build/protocol-test app/src/main/java/dev/mistream/tv/Wire.java app/src/main/java/dev/mistream/tv/VideoAssembler.java app/src/main/java/dev/mistream/tv/VideoPacketStats.java app/src/main/java/dev/mistream/tv/AudioJitter.java app/src/main/java/dev/mistream/tv/Provisioning.java app/src/test/java/dev/mistream/tv/ProtocolTest.java
+javac -encoding UTF-8 -d app/build/protocol-test app/src/main/java/dev/mistream/tv/Wire.java app/src/main/java/dev/mistream/tv/VideoAssembler.java app/src/main/java/dev/mistream/tv/VideoPacketStats.java app/src/main/java/dev/mistream/tv/VideoProgress.java app/src/main/java/dev/mistream/tv/AudioJitter.java app/src/main/java/dev/mistream/tv/Provisioning.java app/src/test/java/dev/mistream/tv/ProtocolTest.java
 java -cp app/build/protocol-test dev.mistream.tv.ProtocolTest
 ```
 

@@ -19,6 +19,7 @@ public final class ProtocolTest {
         @Override public void gap() { gaps++; }
     }
     public static void main(String[] args) {
+        pictureProgress();
         crossLanguageHeader();
         fecEveryPosition();
         orderedDeadlineAndRecovery();
@@ -299,4 +300,37 @@ public final class ProtocolTest {
         return bytes;
     }
     private static void check(boolean condition, String message) { assertions++; if (!condition) throw new AssertionError(message); }
+    private static void pictureProgress() {
+        long first = -1_000_000_000L;  // nanoTime is allowed to be negative.
+        long threshold = VideoProgress.STALL_NS;
+        long cutoff = first + threshold;
+        VideoProgress video = new VideoProgress();
+        check(video.stall(cutoff, VideoProgress.NEVER) == VideoProgress.Stall.NONE, "startup cannot stall");
+        video.packet(first);
+        video.assembled(first);
+        check(video.stall(cutoff - 1, first) == VideoProgress.Stall.NONE, "short gap does not warn");
+        check(video.stall(cutoff, first) == VideoProgress.Stall.NO_VIDEO, "no recent valid video at threshold");
+
+        video.packet(cutoff);
+        check(video.stall(cutoff, first) == VideoProgress.Stall.NO_ASSEMBLED_FRAME, "incomplete video does not recover a stall");
+        video.assembled(cutoff);
+        check(video.stall(cutoff, first) == VideoProgress.Stall.NO_SURFACE_SUBMISSION, "assembled frames without release");
+        check(video.stall(cutoff, cutoff) == VideoProgress.Stall.NONE, "next successful release immediately clears state");
+        check(video.stall(cutoff, cutoff + 1) == VideoProgress.Stall.NONE, "racing newer timestamp is recent");
+        check(video.stall(cutoff, VideoProgress.NEVER) == VideoProgress.Stall.NONE, "canceled session cannot show old warning");
+        check(new VideoProgress().stall(cutoff + threshold, VideoProgress.NEVER) == VideoProgress.Stall.NONE, "new session is not stalled");
+
+        long last = cutoff;
+        for (int tick = 1; tick <= 30; tick++) {
+            long now = cutoff + tick * 200_000_000L;
+            check(video.stall(now, last) == VideoProgress.Stall.NONE, "steady 5 fps is slow, not frozen");
+            last = now;
+        }
+        for (int tick = 1; tick <= 12; tick++) {
+            long now = cutoff + tick * 250_000_000L;
+            check(video.stall(now, now - 250_000_000L) == VideoProgress.Stall.NONE, "250 ms refresh cadence stays quiet");
+        }
+        long beforeWrap = Long.MAX_VALUE - 100;
+        check(video.stall(beforeWrap + 200, beforeWrap) == VideoProgress.Stall.NONE, "monotonic wrap still measures short duration");
+    }
 }
