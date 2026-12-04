@@ -294,6 +294,10 @@ fn run_session(
     s: &Start,
     shutdown: Arc<AtomicBool>,
 ) -> Result<()> {
+    let cancelled = || shutdown.load(Ordering::Relaxed);
+    if cancelled() {
+        return Ok(());
+    }
     let session_id = random_u64()?;
     let udp = UdpSocket::bind(if peer.is_ipv4() {
         "0.0.0.0:0"
@@ -305,12 +309,18 @@ fn run_session(
     socket2::SockRef::from(&udp).set_send_buffer_size(256 * 1024)?;
     let udp = Arc::new(udp);
     let _display = display::RefreshGuard::acquire(cli, s.fps)?;
-    let mut child = encoder::spawn(cli, s)?;
+    let mut child = match encoder::spawn(cli, s, &cancelled) {
+        Err(error) if error.is::<encoder::ProbeCancelled>() => return Ok(()),
+        result => result?,
+    };
     let mut stdout = child.stdout.take().context("FFmpeg stdout")?;
     let stderr = child.stderr.take().context("FFmpeg stderr")?;
     let capture = Capture {
         child: Arc::new(Mutex::new(child)),
     };
+    if cancelled() {
+        return Ok(());
+    }
     let stop = Arc::new(AtomicBool::new(false));
     let epoch = Instant::now();
     let audio_handle = if s.audio {
@@ -418,6 +428,9 @@ fn run_session(
     });
     // From this point all exit paths converge on teardown, including TCP write errors.
     let result = (|| -> Result<()> {
+        if cancelled() {
+            return Ok(());
+        }
         lines.send(json!({"type":"started","session_id":format!("{session_id:016x}"),"width":s.width,"height":s.height,"fps":s.fps,"bitrate_mbps":s.bitrate_mbps,"audio":s.audio,"audio_rate":48000,"audio_channels":2}))?;
         println!(
             "Streaming to {peer}: {}x{}@{} {} Mbps audio={}",

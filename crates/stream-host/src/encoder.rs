@@ -180,22 +180,53 @@ pub fn args(cli: &Cli, s: &Start, encoder: Encoder) -> Result<Vec<String>> {
 /// Both stdout and stderr are bounded, drained concurrently, and the child is reaped
 /// after a timeout. A compiled-in encoder alone is not evidence of a usable driver.
 pub fn probe(cli: &Cli, s: &Start) -> Result<Encoder> {
+    let result = probe_encoder(cli, s, &|| false);
+    record_probe(result.as_ref().copied());
+    result
+}
+
+#[derive(Debug)]
+pub struct ProbeCancelled;
+
+impl std::fmt::Display for ProbeCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Encoder startup cancelled")
+    }
+}
+
+impl std::error::Error for ProbeCancelled {}
+
+fn check_cancelled(cancelled: &dyn Fn() -> bool) -> Result<()> {
+    if cancelled() {
+        Err(ProbeCancelled.into())
+    } else {
+        Ok(())
+    }
+}
+
+fn probe_encoder(cli: &Cli, s: &Start, cancelled: &dyn Fn() -> bool) -> Result<Encoder> {
+    check_cancelled(cancelled)?;
     let result = select_encoder(cli.encoder, |encoder| {
-        probe_one(cli, s, encoder, 3, Duration::from_secs(2))
+        probe_one_cancelable(cli, s, encoder, 3, Duration::from_secs(2), cancelled)
     });
+    check_cancelled(cancelled)?;
+    result
+}
+
+fn record_probe(result: std::result::Result<Encoder, &anyhow::Error>) {
     if let Ok(mut status) = STATUS.lock() {
-        *status = match &result {
+        *status = match result {
             Ok(encoder) => EncoderStatus {
-                selected: Some(*encoder),
+                selected: Some(encoder),
                 error: None,
             },
+            Err(error) if error.is::<ProbeCancelled>() => return,
             Err(error) => EncoderStatus {
                 selected: None,
                 error: Some(format!("{error:#}")),
             },
-        };
+        }
     }
-    result
 }
 
 fn select_encoder(
@@ -211,6 +242,7 @@ fn select_encoder(
     for &candidate in candidates {
         match test(candidate) {
             Ok(()) => return Ok(candidate),
+            Err(error) if error.is::<ProbeCancelled>() => return Err(error),
             Err(error) => errors.push(format!("{}: {error:#}", candidate.label())),
         }
     }
@@ -227,12 +259,25 @@ fn probe_one(
     frames: usize,
     timeout: Duration,
 ) -> Result<()> {
+    probe_one_cancelable(cli, s, encoder, frames, timeout, &|| false)
+}
+
+fn probe_one_cancelable(
+    cli: &Cli,
+    s: &Start,
+    encoder: Encoder,
+    frames: usize,
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<()> {
+    check_cancelled(cancelled)?;
     let mut a = args(cli, s, encoder)?;
     let output_index = a.len() - 3;
     a.splice(
         output_index..output_index,
         ["-frames:v".into(), frames.to_string()],
     );
+    check_cancelled(cancelled)?;
     let mut child = command(&cli.ffmpeg)
         .args(a)
         .stdin(Stdio::null())
@@ -244,8 +289,34 @@ fn probe_one(
     let stderr = child.stderr.take().context("Probe stderr")?;
     let output_reader = thread::spawn(move || drain_bounded(stdout, 16 * 1024 * 1024));
     let error_reader = thread::spawn(move || drain_bounded(stderr, 16 * 1024));
+    let wait_result = wait_for_probe(&mut child, timeout, cancelled);
+    let output = output_reader.join();
+    let errors = error_reader.join();
+    // Still join both readers on cancellation; their outcome must not hide cancellation.
+    let status = wait_result?;
+    let output = output.map_err(|_| anyhow::anyhow!("Probe output reader failed"))??;
+    let errors = errors.map_err(|_| anyhow::anyhow!("Probe error reader failed"))??;
+    check_cancelled(cancelled)?;
+    ensure!(
+        status.success(),
+        "{}",
+        String::from_utf8_lossy(&errors).trim()
+    );
+    let valid = check_bitstream(&output, frames);
+    check_cancelled(cancelled)?;
+    valid
+}
+
+fn wait_for_probe(
+    child: &mut Child,
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<std::process::ExitStatus> {
     let deadline = Instant::now() + timeout;
     let wait_result = loop {
+        if let Err(error) = check_cancelled(cancelled) {
+            break Err(error);
+        }
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
@@ -259,22 +330,14 @@ fn probe_one(
         }
     };
     if wait_result.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
+        stop_and_reap(child);
     }
-    let output = output_reader
-        .join()
-        .map_err(|_| anyhow::anyhow!("Probe output reader failed"))??;
-    let errors = error_reader
-        .join()
-        .map_err(|_| anyhow::anyhow!("Probe error reader failed"))??;
-    let status = wait_result?;
-    ensure!(
-        status.success(),
-        "{}",
-        String::from_utf8_lossy(&errors).trim()
-    );
-    check_bitstream(&output, frames)
+    wait_result
+}
+
+fn stop_and_reap(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn drain_bounded(mut reader: impl Read, limit: usize) -> std::io::Result<Vec<u8>> {
@@ -316,16 +379,35 @@ fn check_bitstream(output: &[u8], expected_frames: usize) -> Result<()> {
     Ok(())
 }
 
-pub fn spawn(cli: &Cli, s: &Start) -> Result<Child> {
-    let encoder = probe(cli, s)?;
-    eprintln!("Selected {} after hardware encode probe", encoder.label());
-    command(&cli.ffmpeg)
-        .args(args(cli, s, encoder)?)
+pub fn spawn(cli: &Cli, s: &Start, cancelled: &dyn Fn() -> bool) -> Result<Child> {
+    let result = probe_encoder(cli, s, cancelled);
+    check_cancelled(cancelled)?;
+    let encoder = match result {
+        Ok(encoder) => encoder,
+        Err(error) => {
+            record_probe(Err(&error));
+            return Err(error);
+        }
+    };
+    let arguments = args(cli, s, encoder)?;
+    check_cancelled(cancelled)?;
+    let mut child = command(&cli.ffmpeg)
+        .args(arguments)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .context("Start FFmpeg; run scripts/setup-ffmpeg.ps1 first or specify --ffmpeg")
+        .context("Start FFmpeg; run scripts/setup-ffmpeg.ps1 first or specify --ffmpeg");
+    if let Err(error) = check_cancelled(cancelled) {
+        // Cancellation can arrive while the OS is creating the process.
+        if let Ok(child) = &mut child {
+            stop_and_reap(child);
+        }
+        return Err(error);
+    }
+    record_probe(Ok(encoder));
+    eprintln!("Selected {} after hardware encode probe", encoder.label());
+    child
 }
 
 pub fn command(path: &Path) -> Command {
@@ -416,6 +498,31 @@ mod tests {
         });
         assert!(result.unwrap_err().to_string().contains("Driver missing"));
         assert_eq!(attempted, [Encoder::Nvenc]);
+    }
+
+    #[test]
+    fn cancellation_never_selects_a_second_encoder() {
+        let mut tried = Vec::new();
+        let error = select_encoder(Encoder::Auto, |encoder| {
+            tried.push(encoder);
+            check_cancelled(&|| true)
+        })
+        .unwrap_err();
+        assert!(error.is::<ProbeCancelled>());
+        assert_eq!(tried, [Encoder::Nvenc]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelled_probe_reaps_its_child_before_returning() {
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let start = Instant::now();
+        let result = wait_for_probe(&mut child, Duration::from_secs(5), &|| {
+            start.elapsed() >= Duration::from_millis(50)
+        });
+        assert!(result.unwrap_err().is::<ProbeCancelled>());
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(child.try_wait().unwrap().is_some());
     }
 
     #[test]
