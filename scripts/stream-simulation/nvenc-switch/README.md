@@ -137,3 +137,9 @@ encoder's largest IDR. No re-encode on the NVIDIA PC is needed for the
 additional measurements.
 
 Regression: `python3 scripts/stream-simulation/nvenc-switch/test-analyze.py`.
+
+### Separate loss-recovery experiment
+
+[Reference invalidation versus emergency IDR](reference-recovery.md) uses the
+same standalone probe in explicit `--recovery` mode, without changing this
+rate-switch experiment or anything shipped.

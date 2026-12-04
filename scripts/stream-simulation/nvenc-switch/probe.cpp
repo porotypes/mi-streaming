@@ -21,6 +21,7 @@
 #endif
 #include <cuda.h>
 #include <nvEncodeAPI.h>
+#include "recovery-plan.h"
 
 namespace fs = std::filesystem;
 constexpr uint32_t Width = 2560, Height = 1440, Fps = 60, Count = 240, Step = 107;
@@ -152,7 +153,7 @@ public:
         ensure(d_.api.nvEncGetEncodeCaps(encoder_, NV_ENC_CODEC_HEVC_GUID, &caps, &value), "HEVC cap query");
         return value;
     }
-    void initialize() {
+    void initialize(unsigned refs = 0, bool allowReferenceHistory = false) {
         NV_ENC_PRESET_CONFIG preset{};
         preset.version = NV_ENC_PRESET_CONFIG_VER;
         preset.presetCfg.version = NV_ENC_CONFIG_VER;
@@ -172,6 +173,11 @@ public:
         rc.multiPass = NV_ENC_MULTI_PASS_DISABLED;
         auto& hevc = cfg_.encodeCodecConfig.hevcConfig;
         hevc.idrPeriod = cfg_.gopLength;
+        if (refs) {
+            hevc.maxNumRefFramesInDPB = allowReferenceHistory ? refs : 1;
+            // Restrict actual P prediction to one reference; keep other pictures as history.
+            if (allowReferenceHistory) hevc.numRefL0 = NV_ENC_NUM_REF_FRAMES_1;
+        }
         hevc.outputAUD = hevc.repeatSPSPPS = 1;
         hevc.enableFillerDataInsertion = hevc.enableIntraRefresh = 0;
 
@@ -217,8 +223,15 @@ public:
         ensure(d_.api.nvEncReconfigureEncoder(encoder_, &params), "NVENC reconfigure");
         return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - before).count();
     }
+    bool supports_invalidation() {
+        return d_.api.nvEncInvalidateRefFrames && capability(NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION);
+    }
+    int invalidate(uint64_t output_timestamp) {
+        return d_.api.nvEncInvalidateRefFrames(encoder_, output_timestamp);
+    }
     void encode(const std::vector<char>& frame, uint32_t i, uint32_t target, long long switchUs,
-                std::ofstream& bitstream, std::ofstream& trace) {
+                std::ofstream& bitstream, std::ofstream& trace,
+                const recovery::Decision* recovery = nullptr) {
         ensure(d_.upload(input_, frame.data(), Bytes), "CUDA upload");
         NV_ENC_MAP_INPUT_RESOURCE map{};
         map.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
@@ -233,7 +246,9 @@ public:
         pic.inputPitch = Width;
         pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
         pic.frameIdx = i;
-        pic.inputTimeStamp = static_cast<uint64_t>(i) * 1000000 / Fps;
+        pic.inputTimeStamp = recovery::timestamp(i);
+        if (recovery && recovery::forces_idr(recovery->action))
+            pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
         pic.outputBitstream = output_;
 
         NV_ENC_LOCK_BITSTREAM locked{};
@@ -258,7 +273,11 @@ public:
         if (locked.outputTimeStamp != pic.inputTimeStamp || !locked.bitstreamSizeInBytes)
             throw std::runtime_error("Expected exactly one in-order nonempty AU for every frame");
         trace << i << ',' << pic.inputTimeStamp << ',' << target << ',' << locked.bitstreamSizeInBytes
-              << ',' << encodeUs << ',' << switchUs << '\n';
+              << ',' << encodeUs << ',' << switchUs;
+        if (recovery)
+            trace << ',' << recovery::label(recovery->action) << ',' << recovery->attempts
+                  << ',' << recovery->api_status << ',' << unsigned(locked.pictureType);
+        trace << '\n';
         if (!trace || !bitstream) throw std::runtime_error("Cannot write trace/bitstream");
     }
     void end() {
@@ -288,6 +307,39 @@ void run(Driver& driver, const fs::path& input, const fs::path& out, const std::
     bitstream.close();
     trace.close();
     if (!trace || !bitstream) throw std::runtime_error("Cannot finish writing trace/bitstream");
+}
+
+void run_recovery(Driver& driver, const fs::path& input, const fs::path& out, unsigned refs,
+                  const recovery::Trial& trial, bool experimental) {
+    const auto arm = std::string(trial.name) + (experimental ? "-rfi" : "-idr");
+    std::ifstream source(input, std::ios::binary);
+    std::ofstream bitstream(out / (arm + ".hevc"), std::ios::binary);
+    std::ofstream trace(out / (arm + ".csv"));
+    if (!source || !bitstream || !trace) throw std::runtime_error("Cannot open recovery files");
+    Session session(driver);
+    const bool multipleRefs = session.capability(NV_ENC_CAPS_SUPPORT_MULTIPLE_REF_FRAMES) != 0;
+    const bool supports = experimental && multipleRefs && session.supports_invalidation();
+    session.initialize(refs, multipleRefs);
+    std::cout << arm << " requested_dpb_refs=" << refs
+              << " configured_dpb_refs=" << (multipleRefs ? refs : 1);
+    if (experimental) std::cout << " rfi_supported=" << supports;
+    std::cout << '\n';
+    trace << "frame,pts_us,target_bps,au_bytes,encode_us,switch_us,action,attempts,api_status,picture_type\n";
+    std::vector<char> frame(Bytes);
+    for (uint32_t i = 0; i < Count; ++i) {
+        if (!source.read(frame.data(), frame.size())) throw std::runtime_error("Truncated NV12 fixture");
+        recovery::Decision decision{recovery::Action::none};
+        if (i == trial.first.feedback || (trial.second.feedback && i == trial.second.feedback)) {
+            const auto event = i == trial.first.feedback ? trial.first : trial.second;
+            decision = recovery::choose(experimental, supports, refs, trial.first.first_missing, event,
+                                        [&](uint64_t pts) { return session.invalidate(pts); });
+        }
+        session.encode(frame, i, High, -1, bitstream, trace, &decision);
+    }
+    session.end();
+    bitstream.close();
+    trace.close();
+    if (!trace || !bitstream) throw std::runtime_error("Cannot finish writing recovery trace/bitstream");
 }
 
 // Integer-only fixture: stable across compilers and OSes; never captures a screen.
@@ -346,9 +398,29 @@ template <typename Char> int probe_main(int argc, Char** argv) try {
         verify_hardware(driver);
         return 0;
     }
+    if ((argc == 5 || argc == 6) && fs::path(argv[1]) == "--recovery") {
+        const auto depthText = fs::path(argv[4]).string();
+        if (depthText != "5" && depthText != "6" && depthText != "8")
+            throw std::runtime_error("Recovery reference depth must be 5, 6 or 8");
+        const unsigned refs = static_cast<unsigned>(std::stoi(depthText));
+        if (fs::file_size(argv[2]) != Count * Bytes)
+            throw std::runtime_error("Input must contain exactly 240 raw 2560x1440 NV12 frames");
+        Driver driver(argc == 6 ? std::stoi(fs::path(argv[5]).string()) : 0);
+        if (!fs::create_directory(argv[3])) throw std::runtime_error("Output directory already exists");
+        {
+            std::ofstream metadata(fs::path(argv[3]) / "requested-dpb-refs.txt");
+            metadata << refs << '\n';
+            metadata.close();
+            if (!metadata) throw std::runtime_error("Cannot write recovery reference config");
+        }
+        for (const auto& trial : recovery::Trials)
+            for (bool experimental : {false, true}) run_recovery(driver, argv[2], argv[3], refs, trial, experimental);
+        return 0;
+    }
     if (argc != 3 && argc != 4) {
         std::cerr << "usage: probe input-1440p60-240frames.nv12 new-output-directory [cuda-device-ordinal]\n"
-                     "       probe --make-fixture output.nv12 | --check-driver\n";
+                     "       probe --make-fixture output.nv12 | --check-driver\n"
+                     "       probe --recovery input.nv12 new-output-directory {5|6|8} [cuda-device-ordinal]\n";
         return 2;
     }
     if (fs::file_size(argv[1]) != Count * Bytes)
