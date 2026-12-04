@@ -340,12 +340,40 @@ pub fn command(path: &Path) -> Command {
     c
 }
 
-pub fn doctor(cli: &Cli) -> Result<()> {
-    let status = command(&cli.ffmpeg)
+fn check_ffmpeg_version(path: &Path, timeout: Duration) -> Result<()> {
+    let mut child = command(path)
         .arg("-version")
-        .status()
-        .context("Cannot run FFmpeg")?;
-    ensure!(status.success(), "FFmpeg version command failed");
+        .stdin(Stdio::null())
+        .spawn()
+        .context("Cannot start FFmpeg version check")?;
+    wait_for_version(&mut child, timeout)
+}
+
+fn wait_for_version(child: &mut Child, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    let wait_result = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            Ok(None) => {
+                break Err(anyhow::anyhow!(
+                    "FFmpeg version check timed out after {timeout:?}"
+                ));
+            }
+            Err(error) => break Err(error).context("Wait for FFmpeg version check"),
+        }
+    };
+    if wait_result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let status = wait_result?;
+    ensure!(status.success(), "FFmpeg version check failed ({status})");
+    Ok(())
+}
+
+pub fn doctor(cli: &Cli) -> Result<()> {
+    check_ffmpeg_version(&cli.ffmpeg, Duration::from_secs(5))?;
     println!(
         "\nTesting {} hardware capture + encode (2560x1440@60)...",
         cli.encoder.label()
@@ -360,9 +388,11 @@ pub fn doctor(cli: &Cli) -> Result<()> {
         bitrate_mbps: 30,
         audio: false,
     };
-    let _display = crate::display::RefreshGuard::acquire(cli, s.fps)?;
-    let selected = probe(cli, &s)?;
-    probe_one(cli, &s, selected, 120, Duration::from_secs(10))?;
+    let _display =
+        crate::display::RefreshGuard::acquire(cli, s.fps).context("Prepare capture display")?;
+    let selected = probe(cli, &s).context("Initial hardware encode check")?;
+    probe_one(cli, &s, selected, 120, Duration::from_secs(10))
+        .context("120-frame HEVC verification")?;
     println!(
         "{} capture + hardware encoder passed: 120 HEVC frames, parameter sets and AUD verified. TV decoder and end-to-end latency still require device testing.",
         selected.label()
@@ -394,6 +424,33 @@ mod tests {
     }
     fn option<'a>(args: &'a [String], name: &str) -> &'a str {
         &args[args.iter().position(|s| s == name).unwrap() + 1]
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_version_distinguishes_success_failure_and_timeout() {
+        for code in [0, 19] {
+            let mut child = Command::new("sh")
+                .args(["-c", &format!("exit {code}")])
+                .spawn()
+                .unwrap();
+            let result = wait_for_version(&mut child, Duration::from_secs(3));
+            if code == 0 {
+                result.unwrap();
+            } else {
+                assert!(result.unwrap_err().to_string().contains("exit status: 19"));
+            }
+        }
+
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let start = Instant::now();
+        let error = wait_for_version(&mut child, Duration::from_millis(50)).unwrap_err();
+        assert!(error.to_string().contains("version check timed out"));
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert!(
+            child.try_wait().unwrap().is_some(),
+            "timed-out child must be reaped"
+        );
     }
 
     #[test]

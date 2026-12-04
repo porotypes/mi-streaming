@@ -165,7 +165,7 @@ cd mi-streaming
 .\artifacts\mi-stream-host.exe --encoder nvenc doctor
 ```
 
-`doctor` 会实际采集桌面并进行硬件编码。使用与本机显卡匹配的后端，结合电视端播放统计检查完整串流链路。
+`doctor` 会实际采集桌面并进行硬件编码。使用与本机显卡匹配的后端，结合电视端播放统计检查完整串流链路。 便携包请从[当前包的主机目录](docs/desktop.md#用当前-windows-包验证-nvidia-采集和编码)直接运行主机程序，不要将 `doctor` 传给桌面启动器。
 
 指定编码器或显卡、显示器：
 
