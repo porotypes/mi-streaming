@@ -2,6 +2,7 @@ mod audio;
 mod config;
 mod display;
 mod encoder;
+mod power;
 #[path = "../../common/state_dir.rs"]
 mod state_dir;
 mod ui;
@@ -416,6 +417,9 @@ fn run_session(
         }
         Ok(())
     });
+    // Kept through teardown; never held by the idle listener or diagnostic commands.
+    let mut session_power =
+        power::SessionPower::new(cli.keep_awake_during_stream, cli.test_pattern);
     // From this point all exit paths converge on teardown, including TCP write errors.
     let result = (|| -> Result<()> {
         lines.send(json!({"type":"started","session_id":format!("{session_id:016x}"),"width":s.width,"height":s.height,"fps":s.fps,"bitrate_mbps":s.bitrate_mbps,"audio":s.audio,"audio_rate":48000,"audio_channels":2}))?;
@@ -445,6 +449,7 @@ fn run_session(
             if epoch.elapsed().as_millis() as u64 > last_frame.load(Ordering::Relaxed) + 8000 {
                 bail!("Encoder produced no video for 8 seconds");
             }
+            session_power.on_video_progress(frames.load(Ordering::Relaxed));
             match lines.read()? {
                 Input::Closed => break,
                 Input::Tick => {}

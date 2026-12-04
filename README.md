@@ -59,6 +59,20 @@ APK 由构建脚本生成，位于 `artifacts/mi-stream-tv-debug.apk`。配对�
 
 ## 配置
 
+### 长时间串流时延后电脑睡眠
+
+如果看电影时长时间不操作电脑，可在启动时选择延后 Windows 自动睡眠。默认关闭，不需要改系统电源计划。
+
+```powershell
+.\MiStreaming.exe --keep-awake-during-stream
+# 从源码构建的版本也可用脚本启动
+.\scripts\start-host.ps1 -KeepAwakeDuringStream
+```
+
+电脑接受串流且成功发出视频后才向 Windows 请求延后**系统空闲睡眠**，停止或断开后释放。待机监听、自检和合成测试图不生效；Windows 拒绝请求时仍会继续串流。该选项不会让显示器保持常亮、改变合盖或手动睡眠行为，也不会唤醒已经睡眠的电脑。部分使用 Modern Standby 的电脑在电池供电时仍可能按系统策略睡眠。
+
+Windows 上可用 `powercfg /requests` 对比播放前、播放中和停止后，检查 `mi-stream-host.exe` 的 `SYSTEM` 请求。该命令只读取请求，不修改设置。参见 [Microsoft 的电源请求限制](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-powersetrequest)。
+
 ### 默认参数
 
 | 项目 | 默认值 |

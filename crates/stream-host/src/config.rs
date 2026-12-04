@@ -39,6 +39,9 @@ pub struct Cli {
     /// Synthetic test source instead of desktop, still uses hardware encoding
     #[arg(long, global = true)]
     pub test_pattern: bool,
+    /// Request that Windows defer idle system sleep only while sending real video
+    #[arg(long, global = true)]
+    pub keep_awake_during_stream: bool,
     /// Local React control-panel HTTP port (loopback only)
     #[arg(long, default_value_t = 47989, global = true)]
     pub ui_port: u16,
@@ -138,6 +141,14 @@ mod tests {
         s.width = 2560;
         s.bitrate_mbps = 1000;
         assert!(s.validate().is_err());
+    }
+    #[test]
+    fn system_idle_sleep_deferral_requires_explicit_flag() {
+        assert!(!Cli::parse_from(["mi-stream-host"]).keep_awake_during_stream);
+        assert!(
+            Cli::parse_from(["mi-stream-host", "serve", "--keep-awake-during-stream"])
+                .keep_awake_during_stream
+        );
     }
     #[test]
     fn auth_rejects_prefix_and_non_ascii() {
