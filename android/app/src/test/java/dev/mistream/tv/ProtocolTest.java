@@ -24,6 +24,7 @@ public final class ProtocolTest {
         orderedDeadlineAndRecovery();
         immediateKeyRecovery();
         pacedKeyframes();
+        videoDeliveryTiming();
         sequenceWrap();
         boundAndMalformedMetadata();
         audioOrdering();
@@ -149,6 +150,60 @@ public final class ProtocolTest {
         List<byte[]> slow = packets(new byte[Wire.PAYLOAD * 32], 1, true, Wire.VIDEO);
         for (int n = 0; n < 27; n++) offer(hard, slow.get(n), n * 10_000_000L);
         check(hard.lost > 0 && capped.frames.isEmpty(), "progress cannot evade200ms hard cap");
+    }
+    private static void videoDeliveryTiming() {
+        final long ms = 1_000_000L;
+        long[] clock = {0};
+        VideoSink sink = new VideoSink();
+        VideoAssembler assembler = new VideoAssembler(sink, () -> clock[0]);
+        byte[] key = new byte[3 * Wire.PAYLOAD];
+        new Random(123).nextBytes(key);
+        List<byte[]> parts = packets(key, Wire.MASK - 1, true, Wire.VIDEO);
+        // Progress within the 35 ms idle deadline despite 43 ms from first to last.
+        offer(assembler, parts.get(0), 0);
+        offer(assembler, parts.get(1), 20 * ms);
+        check(assembler.takeDeliveryTiming().samples == 0, "partial frame has no latency sample");
+        clock[0] = 44 * ms;
+        offer(assembler, parts.get(2), 43 * ms);
+        VideoAssembler.DeliveryTiming sample = assembler.takeDeliveryTiming();
+        check(sample.samples == 1 && sample.assemblySumNs == 44 * ms && sample.assemblyMaxNs == 44 * ms
+                && sample.orderMaxNs == 0, "timing includes actual completion, not only final packet arrival");
+        check(sink.frames.get(0).receivedNs == 43 * ms && Arrays.equals(key, sink.frames.get(0).bytes),
+                "legacy decoder timestamp and assembled bytes unchanged");
+
+        byte[] previous = new byte[Wire.PAYLOAD + 3], following = new byte[Wire.PAYLOAD + 7];
+        new Random(231).nextBytes(previous); new Random(232).nextBytes(following);
+        List<byte[]> a = packets(previous, Wire.MASK, false, Wire.VIDEO);
+        List<byte[]> b = packets(following, 0, false, Wire.VIDEO);
+        offer(assembler, a.get(0), 50 * ms);
+        offer(assembler, b.get(2), 51 * ms); // Parity is this frame's first useful fragment.
+        clock[0] = 56 * ms;
+        offer(assembler, b.get(0), 55 * ms); // FEC completed the following frame.
+        clock[0] = 65 * ms;
+        offer(assembler, b.get(0), 65 * ms); // Duplicate.
+        offer(assembler, b.get(1), 65 * ms); // Late original for the repaired fragment.
+        check(assembler.takeDeliveryTiming().samples == 0, "completed P frame still waits for predecessor");
+        clock[0] = 76 * ms;
+        offer(assembler, a.get(1), 75 * ms);
+        sample = assembler.takeDeliveryTiming();
+        check(sample.samples == 2 && sample.assemblySumNs == 31 * ms && sample.assemblyMaxNs == 26 * ms,
+                "FEC completion time never moves for repeats or late originals");
+        check(sample.orderSumNs == 20 * ms && sample.orderMaxNs == 20 * ms,
+                "complete frame delay behind missing predecessor is separate");
+        check(sink.frames.size() == 3 && sink.frames.get(1).id == Wire.MASK && sink.frames.get(2).id == 0
+                && Arrays.equals(previous, sink.frames.get(1).bytes)
+                && Arrays.equals(following, sink.frames.get(2).bytes), "same ordered delivery and bytes across wrap");
+        check(assembler.takeDeliveryTiming().samples == 0, "snapshot resets the diagnostic interval");
+
+        offer(assembler, packets(new byte[2 * Wire.PAYLOAD], 1, false, Wire.VIDEO).get(0), 80 * ms);
+        assembler.tick(115 * ms);
+        check(sink.gaps == 1 && assembler.takeDeliveryTiming().samples == 0,
+                "expired frame does not create a timing sample");
+        clock[0] = 117 * ms;
+        offer(assembler, packets(new byte[]{9}, 2, true, Wire.VIDEO).get(0), 117 * ms);
+        sample = assembler.takeDeliveryTiming();
+        check(sample.samples == 1 && sample.assemblySumNs == 0 && sample.orderSumNs == 0,
+                "a new zero-duration sample after recovery is valid, not missing");
     }
     private static void boundAndMalformedMetadata() {
         VideoSink sink = new VideoSink(); VideoAssembler assembler = new VideoAssembler(sink);

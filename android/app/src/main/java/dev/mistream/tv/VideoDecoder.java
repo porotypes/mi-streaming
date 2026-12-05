@@ -60,7 +60,7 @@ final class VideoDecoder implements AutoCloseable {
     private boolean awaitingKey = true;
     private volatile int generation;
     volatile long rendered, queueDrops;
-    volatile double decodeMs;
+    volatile double decodeMs = Double.NaN;
     volatile int outputWidth, outputHeight;
     final String codecName;
 
@@ -217,7 +217,7 @@ final class VideoDecoder implements AutoCloseable {
             long releaseNs = System.nanoTime();
             trackRelease(latestPts, arrival, releaseNs, codecGeneration);
             codec.releaseOutputBuffer(latest, releaseNs);
-            if (arrival != null) decodeMs = (System.nanoTime() - arrival) / 1_000_000.0;
+            decodeMs = arrival == null ? Double.NaN : (System.nanoTime() - arrival) / 1_000_000.0;
             rendered++;
         }
     }
@@ -269,8 +269,8 @@ final class VideoDecoder implements AutoCloseable {
             expireRenderRecords(now);
             RenderTiming snapshot = new RenderTiming(renderSamples, now, surfaceSumNs, surfaceMaxNs, receiveSumNs, receiveMaxNs);
             renderTiming = snapshot;
-            String latency = snapshot.samples == 0 ? "release_to_surface_ms=n/a receive_to_surface_ms=n/a"
-                    : String.format(Locale.US, "release_to_surface_ms=%.2f/%.2f receive_to_surface_ms=%.2f/%.2f",
+            String latency = snapshot.samples == 0 ? "release_to_surface_ms=n/a ordered_handoff_to_surface_ms=n/a"
+                    : String.format(Locale.US, "release_to_surface_ms=%.2f/%.2f ordered_handoff_to_surface_ms=%.2f/%.2f",
                             snapshot.surfaceMeanMs, snapshot.surfaceMaxMs, snapshot.receiveMeanMs, snapshot.receiveMaxMs);
             message = String.format(Locale.US,
                     "codec=%s window_ms=%.0f released=%d valid=%d %s pending=%d unmatched=%d invalid=%d expired=%d (mean/max; Surface fence report, not photon)",

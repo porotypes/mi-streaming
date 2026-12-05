@@ -166,9 +166,20 @@ final class StreamSession implements AutoCloseable {
         long frames = video == null ? 0 : video.rendered;
         double seconds = Math.max(0.001, (now - previousStatsNs) / 1e9);
         double mbps = (bytes - previousBytes) * 8 / seconds / 1e6;
+        boolean submittedInWindow = frames != previousFrames;
         double fps = (frames - previousFrames) / seconds;
         previousBytes = bytes; previousFrames = frames; previousStatsNs = now;
         VideoAssembler assembly = assembler;
+        VideoAssembler.DeliveryTiming delivery = assembly == null ? null : assembly.takeDeliveryTiming();
+        String assemblyTiming = delivery == null || delivery.samples == 0
+                ? "收片组帧 / 有序等待：暂无送解样本"
+                : String.format(Locale.US, "收片组帧 %.1f / %.1f ms · 有序等待 %.1f / %.1f ms（均/最大，%d 帧）",
+                        delivery.assemblySumNs / (double) delivery.samples / 1e6, delivery.assemblyMaxNs / 1e6,
+                        delivery.orderSumNs / (double) delivery.samples / 1e6, delivery.orderMaxNs / 1e6, delivery.samples);
+        double decodeMs = video == null ? Double.NaN : video.decodeMs;
+        String decodeTiming = !submittedInWindow || Double.isNaN(decodeMs)
+                ? "有序送解→提交：暂无样本"
+                : String.format(Locale.US, "有序送解→提交 %.1f ms（最近）", decodeMs);
         AudioPlayer player = audio;
         AudioJitter audioJitter = jitter;
         VideoPacketStats.Snapshot packets = packetStats.snapshot();
@@ -177,13 +188,13 @@ final class StreamSession implements AutoCloseable {
         VideoDecoder.RenderTiming timing = video == null ? null : video.renderTiming();
         String surfaceTiming = timing == null || timing.samples == 0
                 ? "Surface 回报：无有效样本（非光子）"
-                : String.format(Locale.US, "提交→Surface %.1f / %.1f ms（均/最大，%d 样本）\n接收→Surface %.1f / %.1f ms（非光子）",
+                : String.format(Locale.US, "提交→Surface %.1f / %.1f ms（均/最大，%d 样本）\n有序送解→Surface %.1f / %.1f ms（非光子）",
                         timing.surfaceMeanMs, timing.surfaceMaxMs, timing.samples, timing.receiveMeanMs, timing.receiveMaxMs);
         return String.format(Locale.US,
-                "HEVC  %d × %d  ·  目标 60 fps\n提交 %.1f fps  ·  %.1f Mbps\n网络往返 RTT %s\n电视解码/队列 %.1f ms\n%s\n视频分片丢包 %s（累计 / FEC 前）\nFEC 恢复 %d  ·  视频断续 %d  ·  队列丢帧 %d\n音频断续 %d  ·  播放重置 %d  ·  缓冲 %.0f ms\n无效数据包 %d\n丢包仅统计已见帧；延迟非端到端",
+                "HEVC  %d × %d  ·  目标 60 fps\n提交 %.1f fps  ·  %.1f Mbps\n网络往返 RTT %s\n%s\n%s\n%s\n视频分片丢包 %s（累计 / FEC 前）\nFEC 恢复 %d  ·  视频断续 %d  ·  队列丢帧 %d\n音频断续 %d  ·  播放重置 %d  ·  缓冲 %.0f ms\n无效数据包 %d\n丢包仅统计已见帧；延迟非端到端",
                 video == null || video.outputWidth == 0 ? config.width : video.outputWidth,
                 video == null || video.outputHeight == 0 ? config.height : video.outputHeight,
-                fps, mbps, rtt, video == null ? 0 : video.decodeMs, surfaceTiming, loss,
+                fps, mbps, rtt, assemblyTiming, decodeTiming, surfaceTiming, loss,
                 assembly == null ? 0 : assembly.recovered, assembly == null ? 0 : assembly.lost,
                 video == null ? 0 : video.queueDrops, audioJitter == null ? 0 : audioJitter.gaps,
                 player == null ? 0 : player.resets, player == null ? 0 : player.bufferFrames / 48.0,

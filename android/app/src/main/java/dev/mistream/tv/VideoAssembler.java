@@ -3,6 +3,7 @@ package dev.mistream.tv;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.function.LongSupplier;
 
 /** Bounded ordered HEVC access-unit assembly, single receive-thread ownership. */
 final class VideoAssembler {
@@ -14,15 +15,23 @@ final class VideoAssembler {
     }
     static final class Frame {
         final byte[] bytes;
-        final long id, pts, receivedNs;
+        final long id, pts, receivedNs; // Legacy drain-trigger time, not packet reception.
         final boolean key;
         Frame(byte[] bytes, long id, long pts, long receivedNs, boolean key) {
             this.bytes = bytes; this.id = id; this.pts = pts; this.receivedNs = receivedNs; this.key = key;
         }
     }
+    static final class DeliveryTiming {
+        final long samples, assemblySumNs, assemblyMaxNs, orderSumNs, orderMaxNs;
+        DeliveryTiming(long samples, long assemblySumNs, long assemblyMaxNs, long orderSumNs, long orderMaxNs) {
+            this.samples = samples;
+            this.assemblySumNs = assemblySumNs; this.assemblyMaxNs = assemblyMaxNs;
+            this.orderSumNs = orderSumNs; this.orderMaxNs = orderMaxNs;
+        }
+    }
     private static final class Assembly {
         final long id, pts, firstNs;
-        long lastNewNs;
+        long lastNewNs, completedNs;
         final boolean key;
         final byte[] data;
         final boolean[] seen;
@@ -37,11 +46,38 @@ final class VideoAssembler {
     private final LinkedHashMap<Long, Assembly> pending = new LinkedHashMap<>();
     private final LinkedHashMap<Long, Boolean> discarded = new LinkedHashMap<>();
     private final Sink sink;
+    private final LongSupplier timingClock;
+    private final Object timingLock = new Object();
+    private long timingSamples, assemblySumNs, assemblyMaxNs, orderSumNs, orderMaxNs;
     private boolean waitingKey = true;
     private long expected;
     volatile long recovered, lost, malformed, delivered;
 
-    VideoAssembler(Sink sink) { this.sink = sink; }
+    VideoAssembler(Sink sink) { this(sink, System::nanoTime); }
+
+    // Only diagnostics use this clock. Expiry and decoder timing keep the replayable "now".
+    VideoAssembler(Sink sink, LongSupplier timingClock) {
+        this.sink = sink; this.timingClock = timingClock;
+    }
+
+    DeliveryTiming takeDeliveryTiming() {
+        synchronized (timingLock) {
+            DeliveryTiming snapshot = new DeliveryTiming(timingSamples, assemblySumNs, assemblyMaxNs, orderSumNs, orderMaxNs);
+            timingSamples = assemblySumNs = assemblyMaxNs = orderSumNs = orderMaxNs = 0;
+            return snapshot;
+        }
+    }
+
+    private void recordDelivery(Assembly a, long handedOffNs) {
+        long assemblyNs = a.completedNs - a.firstNs;
+        long orderNs = handedOffNs - a.completedNs;
+        if (assemblyNs < 0 || orderNs < 0) return;
+        synchronized (timingLock) {
+            timingSamples++;
+            assemblySumNs += assemblyNs; assemblyMaxNs = Math.max(assemblyMaxNs, assemblyNs);
+            orderSumNs += orderNs; orderMaxNs = Math.max(orderMaxNs, orderNs);
+        }
+    }
 
     void offer(Wire.Packet p, long now) {
         if (p.kind != Wire.VIDEO) return;
@@ -71,6 +107,7 @@ final class VideoAssembler {
             a.received++;
             a.lastNewNs = now;
         }
+        boolean wasComplete = a.complete;
         if (a.received == a.seen.length) a.complete = true;
         else if (!a.complete && a.parity != null && a.received == a.seen.length - 1) {
             int missing = -1;
@@ -84,6 +121,7 @@ final class VideoAssembler {
                     Math.min(Wire.PAYLOAD, a.data.length - missing * Wire.PAYLOAD));
             a.complete = true; recovered++;
         }
+        if (!wasComplete && a.complete) a.completedNs = timingClock.getAsLong();
         drain(now);
     }
 
@@ -108,7 +146,10 @@ final class VideoAssembler {
             Assembly a = pending.get(expected);
             if (a != null && a.complete) {
                 pending.remove(expected);
-                sink.frame(new Frame(a.data, a.id, a.pts, now, a.key));
+                Frame frame = new Frame(a.data, a.id, a.pts, now, a.key);
+                long handedOffNs = timingClock.getAsLong();
+                sink.frame(frame);
+                recordDelivery(a, handedOffNs);
                 delivered++; expected = Wire.next(expected);
                 continue;
             }
