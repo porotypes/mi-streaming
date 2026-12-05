@@ -16,11 +16,13 @@ final class AudioPlayer implements AutoCloseable {
     private static final int MAX_NATIVE_BACKLOG_FRAMES = PACKET_FRAMES * 8;
     private static final class Chunk {
         final byte[] bytes;
-        final boolean reset;
+        final boolean reset, isolated;
+        final long reorderWaitNs;
         final String resetReason;
         final long queuedNs = System.nanoTime();
-        Chunk(byte[] bytes, String resetReason) {
+        Chunk(byte[] bytes, String resetReason, boolean isolated, long reorderWaitNs) {
             this.bytes = bytes; this.resetReason = resetReason; this.reset = resetReason != null;
+            this.isolated = isolated; this.reorderWaitNs = reorderWaitNs;
         }
     }
     // Six packets tolerate a 30 ms receive burst without adding a prebuffer:
@@ -31,7 +33,7 @@ final class AudioPlayer implements AutoCloseable {
     private final Thread worker;
     private final VideoDecoder.Listener listener;
     private volatile boolean running = true;
-    volatile long resets;
+    volatile long resets, isolatedSkips;
     volatile int bufferFrames;
 
     AudioPlayer(VideoDecoder.Listener listener) {
@@ -71,15 +73,20 @@ final class AudioPlayer implements AutoCloseable {
         previous.release();
     }
 
-    synchronized void offer(byte[] data, boolean discontinuity) {
+    void offer(byte[] data, boolean discontinuity) {
+        offer(data, discontinuity ? AudioJitter.Continuity.RESET : AudioJitter.Continuity.CONTIGUOUS, 0);
+    }
+
+    synchronized void offer(byte[] data, AudioJitter.Continuity continuity, long reorderWaitNs) {
         if (!running) return;
-        if (discontinuity || queue.remainingCapacity() == 0) {
-            queue.clear(); queue.offer(new Chunk(data, discontinuity ? "discontinuity" : "offer-overflow"));
-        } else queue.offer(new Chunk(data, null));
+        boolean reset = continuity == AudioJitter.Continuity.RESET;
+        if (reset || queue.remainingCapacity() == 0) {
+            queue.clear(); queue.offer(new Chunk(data, reset ? "discontinuity" : "offer-overflow", false, 0));
+        } else queue.offer(new Chunk(data, null, continuity == AudioJitter.Continuity.ONE_MISSING, reorderWaitNs));
     }
 
     private void run() {
-        long written = 0;
+        long written = 0, previousHead = 0;
         long lastPacket = 0;
         long lastGrowth = System.nanoTime();
         boolean playing = false;
@@ -99,7 +106,7 @@ final class AudioPlayer implements AutoCloseable {
                 if (now - chunk.queuedNs >= MAX_QUEUE_AGE_NS) {
                     if (playing || written != 0) {
                         resetPlayback("age", chunk, written, lastPacket);
-                        written = 0; playing = false;
+                        written = previousHead = 0; playing = false;
                     }
                     continue;
                 }
@@ -119,9 +126,19 @@ final class AudioPlayer implements AutoCloseable {
                         : lastPacket != 0 && now - lastPacket > 50_000_000L ? "idle"
                         : written - played > Math.max(bufferFrames + PACKET_FRAMES * 2, MAX_NATIVE_BACKLOG_FRAMES)
                                 ? "native-backlog" : null;
+                long backlog = written - played;
+                // Zero, regression, or impossible backlog cannot prove a healthy queue.
+                long ageNs = now - chunk.queuedNs + chunk.reorderWaitNs;
+                if (resetReason == null && chunk.isolated) {
+                    boolean trusted = playing && played > 0 && played >= previousHead
+                            && backlog >= 0 && backlog <= bufferFrames
+                            && ageNs + (backlog * 1_000_000L / 48) < MAX_QUEUE_AGE_NS;
+                    if (!trusted) resetReason = "isolated-untrusted";
+                }
+                previousHead = played;
                 if (resetReason != null) {
                     resetPlayback(resetReason, chunk, written, lastPacket);
-                    written = 0; playing = false;
+                    written = previousHead = 0; playing = false;
                 }
                 lastPacket = now;
                 int offset = 0;
@@ -139,7 +156,7 @@ final class AudioPlayer implements AutoCloseable {
                             if (growBuffer("write-timeout")) lastGrowth = timeoutNow;
                         }
                         resetPlayback("write-timeout", chunk, written, lastPacket);
-                        written = 0; playing = false; break;
+                        written = previousHead = 0; playing = false; break;
                     }
                     int count = track.write(chunk.bytes, offset, chunk.bytes.length - offset, AudioTrack.WRITE_NON_BLOCKING);
                     if (count == AudioTrack.ERROR_DEAD_OBJECT && established && !replaced) {
@@ -155,7 +172,7 @@ final class AudioPlayer implements AutoCloseable {
                                     VideoDecoder.usefulMessage(error), error);
                         }
                         if (!running) break playback;
-                        written = 0;
+                        written = previousHead = 0;
                         lastPacket = 0;
                         lastGrowth = System.nanoTime();
                         previousUnderruns = track.getUnderrunCount();
@@ -172,7 +189,10 @@ final class AudioPlayer implements AutoCloseable {
                     if (count < 0) throw new IllegalStateException("AudioTrack 写入错误 " + count);
                     offset += count; written += count / 4;
                     if (!playing && offset > 0 && running) { track.play(); playing = true; }
-                    if (playing && offset == chunk.bytes.length) established = true;
+                    if (playing && offset == chunk.bytes.length) {
+                        established = true;
+                        if (chunk.isolated && resetReason == null) isolatedSkips++;
+                    }
                     if (count == 0) {
                         Thread.sleep(1);
                     }

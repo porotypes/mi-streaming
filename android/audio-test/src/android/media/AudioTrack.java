@@ -1,6 +1,7 @@
 package android.media;
 
 import java.util.ArrayList;
+import java.util.ArrayDeque;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -16,6 +17,28 @@ public final class AudioTrack {
     public static volatile CountDownLatch replacementGate = new CountDownLatch(0);
     public static final List<String> trace = Collections.synchronizedList(new ArrayList<>());
     private final int id;
+    public static volatile boolean manualPlayback, recordBytes;
+    public static final List<byte[]> payloads = Collections.synchronizedList(new ArrayList<>());
+    public static volatile AudioTrack active;
+    public static volatile int mutedFrames;
+    // A queued frame and its eventual audible virtual sample index. Test only.
+    private final ArrayDeque<Integer> manualQueue = new ArrayDeque<>();
+    private int manualPosition, syntheticClock;
+    private boolean manualPlaying;
+    public final List<Integer> rendered = Collections.synchronizedList(new ArrayList<>());
+    public final List<Integer> renderedAt = Collections.synchronizedList(new ArrayList<>());
+    public final List<Integer> discarded = Collections.synchronizedList(new ArrayList<>());
+    public synchronized void advance(int frames) {
+        for (int i = 0; i < frames; ++i) {
+            if (manualPlaying && !manualQueue.isEmpty()) {
+                rendered.add(manualQueue.remove());
+                renderedAt.add(syntheticClock);
+                manualPosition++;
+            } else if (manualPlaying) mutedFrames++;
+            syntheticClock++;
+        }
+        if (manualPlaying && manualQueue.isEmpty()) underruns++;
+    }
     private boolean released;
 
     private AudioTrack(int id) { this.id = id; }
@@ -26,6 +49,7 @@ public final class AudioTrack {
 
     public static void reset(int floor) {
         minimum = floor;
+        manualPlayback = recordBytes = false; active = null; mutedFrames = 0; payloads.clear();
         underruns = flushes = configured = capacity = 0;
         stallBelowMixerPeriod = false;
         advancePlaybackHead = false;
@@ -57,7 +81,9 @@ public final class AudioTrack {
                 }
                 if (interrupted) Thread.currentThread().interrupt();
             }
-            return new AudioTrack(id);
+            AudioTrack result = new AudioTrack(id);
+            active = result;
+            return result;
         }
     }
 
@@ -76,14 +102,20 @@ public final class AudioTrack {
         catch (InterruptedException error) { Thread.currentThread().interrupt(); }
         return underruns;
     }
-    public int getPlaybackHeadPosition() { return advancePlaybackHead ? submittedFrames : 0; }
-    public void pause() { }
-    public void flush() { queuedFrames = submittedFrames = 0; flushes++; }
-    public void play() {
-        if (released) throw new AssertionError("play on released AudioTrack");
-        plays++;
+    public synchronized int getPlaybackHeadPosition() {
+        if (manualPlayback) return manualPosition;
+        return advancePlaybackHead ? submittedFrames : 0;
     }
-    public int write(byte[] bytes, int offset, int length, int mode) {
+    public synchronized void pause() { manualPlaying = false; }
+    public synchronized void flush() {
+        discarded.addAll(manualQueue); manualQueue.clear();
+        queuedFrames = submittedFrames = manualPosition = 0; flushes++;
+    }
+    public synchronized void play() {
+        if (released) throw new AssertionError("play on released AudioTrack");
+        manualPlaying = true; plays++;
+    }
+    public synchronized int write(byte[] bytes, int offset, int length, int mode) {
         if (released) throw new AssertionError("write on released AudioTrack");
         int error = nextError;
         if (error != 0) {
@@ -96,12 +128,18 @@ public final class AudioTrack {
             nextError = errorAfterShortWrite;
             errorAfterShortWrite = 0;
         }
+        if (manualPlayback) {
+            length = Math.min(length, (configured - manualQueue.size()) * 4);
+            if (length <= 0) return 0;
+            for (int at = offset; at < offset + length; at += 4) manualQueue.add((int) bytes[at]);
+        }
         trace.add("write:" + id + ":" + bytes[offset] + ":" + offset + ":" + length);
         if (stallBelowMixerPeriod && configured < 864) {
             int available = configured - queuedFrames;
             if (available < length / 4) return 0;
             queuedFrames += length / 4;
         }
+        if (recordBytes) payloads.add(java.util.Arrays.copyOfRange(bytes, offset, offset + length));
         submittedFrames += length / 4;
         writes.add((int) bytes[offset]);
         return length;

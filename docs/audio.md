@@ -11,3 +11,21 @@ The timestamps use a sample-count clock anchored to the host session's monotonic
 The Android receiver keeps at most six 5 ms packets and rejects packets older than 40 ms. AudioTrack initially requests a 10 ms effective buffer. Observed underruns during continuous playback grow that request in 5 ms steps up to 40 ms, at most once per 250 ms during normal playback. Allocation capacity is at least 40 ms so adaptation is not clamped at the original 20 ms capacity. A sustained write timeout also grows the effective buffer; if playback has never advanced, each 40 ms deadline may grow it by one step to escape a buffer smaller than the hardware mixer period. Firmware may impose a larger minimum, which is respected. The overlay reports the actual effective buffer capacity, not the amount currently queued or measured speaker latency. The 10 ms reorder deadline applies only to missing/out-of-order packets; in-order PCM is delivered immediately.
 
 References: [Microsoft loopback recording](https://learn.microsoft.com/en-us/windows/win32/coreaudio/loopback-recording), [capture buffer and silence flags](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiocaptureclient-getbuffer), [shared stream initialization](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-initialize).
+
+## 丢失单个音频包时的续播
+
+电视仍先等现有的 10 ms 重排窗口。刚收到的两端音频包如果只隔一个序号，PCM
+时间戳正好差 10,000 µs，且前包仍新鲜，才标记为单包缺失。播放线程还会验证
+AudioTrack 已经播放、读到可信的单调播放头，且待播数据和新包的估算年龄仍低于
+原有 40 ms 预算；否则沿用重置。通过这些检查时，跳过缺失的 5 ms，保留之前已
+排队的有效 PCM，按原顺序直接送入后续音频。不增加启动预缓冲，不生成静音，不改变
+PCM 格式或协议，不影响视频。
+
+超过一个连续丢包、时间戳重新对齐、旧数据、队列满以及设备失效仍走原来的恢复流程。
+性能统计分别显示音频断续、播放重置，以及单包丢失后真正成功送入下一包的次数。
+
+软件对照（推进 AudioTrack 替身采样时钟）：判定时如果还有 5 ms 的有效声音，旧版
+先丢掉这 5 ms，新方案保留并播完，下一块新音频相应晚 5 ms 开始；再补 5 ms
+静音则会晚 10 ms，因此不选补静音。如果队列已空，新旧在模型中都是立即送播新音频，
+但新方案不用清空或重启 AudioTrack。这既不会恢复网络丢失的样本，也不代表真实电视
+听不到断续。还没有无线链路、电视声学或音画同步测量。

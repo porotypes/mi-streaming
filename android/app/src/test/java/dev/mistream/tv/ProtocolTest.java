@@ -166,7 +166,7 @@ public final class ProtocolTest {
     }
     private static void audioOrdering() {
         List<Integer> output = new ArrayList<>(); List<Boolean> resets = new ArrayList<>();
-        AudioJitter jitter = new AudioJitter((bytes, reset) -> { output.add(bytes[0] & 255); resets.add(reset); });
+        AudioJitter jitter = new AudioJitter((bytes, continuity, waited) -> { output.add(bytes[0] & 255); resets.add(continuity == AudioJitter.Continuity.RESET); });
         audio(jitter, 0, 0); audio(jitter, 2, 1); audio(jitter, 1, 2);
         check(output.equals(Arrays.asList(0, 1, 2)), "audio reorder before deadline");
         audio(jitter, 4, 3_000_000); jitter.tick(13_000_000);
