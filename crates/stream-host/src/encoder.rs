@@ -182,6 +182,14 @@ pub fn args(cli: &Cli, s: &Start, encoder: Encoder) -> Result<Vec<String>> {
 pub fn probe(cli: &Cli, s: &Start) -> Result<Encoder> {
     let result = select_encoder(cli.encoder, |encoder| {
         probe_one(cli, s, encoder, 3, Duration::from_secs(2))
+    })
+    .map_err(|error| {
+        let hint = if cli.test_pattern {
+            "Check FFmpeg, GPU driver and --nvenc-gpu (for NVIDIA)."
+        } else {
+            "Check GPU driver, --adapter/--monitor and --nvenc-gpu."
+        };
+        anyhow::anyhow!("No working HEVC hardware encoder. {hint} {error:#}")
     });
     if let Ok(mut status) = STATUS.lock() {
         *status = match &result {
@@ -214,10 +222,7 @@ fn select_encoder(
             Err(error) => errors.push(format!("{}: {error:#}", candidate.label())),
         }
     }
-    bail!(
-        "No working HEVC hardware encoder. Check GPU driver, --adapter/--monitor and --nvenc-gpu. {}",
-        errors.join(" | ")
-    )
+    bail!("{}", errors.join(" | "));
 }
 
 fn probe_one(
@@ -346,10 +351,18 @@ pub fn doctor(cli: &Cli) -> Result<()> {
         .status()
         .context("Cannot run FFmpeg")?;
     ensure!(status.success(), "FFmpeg version command failed");
+    let source = if cli.test_pattern {
+        "synthetic FFmpeg input (no desktop capture)"
+    } else {
+        "desktop capture"
+    };
     println!(
-        "\nTesting {} hardware capture + encode (2560x1440@60)...",
+        "\nTesting {} hardware HEVC encode with {source} (2560x1440@60)...",
         cli.encoder.label()
     );
+    if cli.test_pattern {
+        println!("Capture adapter/output and display refresh recovery are not used.");
+    }
     let s = Start {
         message_type: "start".into(),
         token: String::new(),
@@ -360,14 +373,18 @@ pub fn doctor(cli: &Cli) -> Result<()> {
         bitrate_mbps: 30,
         audio: false,
     };
-    let _display = crate::display::RefreshGuard::acquire(cli, s.fps)?;
+    let _display = if cli.test_pattern {
+        None
+    } else {
+        Some(crate::display::RefreshGuard::acquire(cli, s.fps).context("Prepare capture display")?)
+    };
     let selected = probe(cli, &s)?;
     probe_one(cli, &s, selected, 120, Duration::from_secs(10))?;
     println!(
-        "{} capture + hardware encoder passed: 120 HEVC frames, parameter sets and AUD verified. TV decoder and end-to-end latency still require device testing.",
+        "{} passed with {source}: 120 HEVC frames, parameter sets and AUD verified. This does not measure Wi-Fi, TV playback or end-to-end latency.",
         selected.label()
     );
-    if selected == Encoder::Nvenc {
+    if !cli.test_pattern && selected == Encoder::Nvenc {
         println!(
             "NVENC: Desktop Duplication capture + CPU BT.709/NV12 conversion + NVIDIA hardware HEVC encoding."
         );
@@ -416,6 +433,34 @@ mod tests {
         });
         assert!(result.unwrap_err().to_string().contains("Driver missing"));
         assert_eq!(attempted, [Encoder::Nvenc]);
+    }
+
+    #[test]
+    fn synthetic_doctor_uses_selected_nvenc_gpu_without_a_capture_device() {
+        let cli = Cli::parse_from([
+            "host",
+            "--encoder",
+            "nvenc",
+            "--nvenc-gpu",
+            "1",
+            "--adapter",
+            "43",
+            "--monitor",
+            "29",
+            "--test-pattern",
+            "doctor",
+        ]);
+        let a = args(&cli, &start(), cli.encoder).unwrap();
+        assert_eq!(option(&a, "-c:v"), "hevc_nvenc");
+        assert_eq!(option(&a, "-gpu"), "1");
+        assert!(option(&a, "-i").starts_with("testsrc2=size=2560x1440:rate=60,"));
+        assert!(!a.iter().any(|arg| {
+            matches!(
+                arg.as_str(),
+                "-init_hw_device" | "-filter_hw_device" | "-filter_complex"
+            ) || arg.contains("ddagrab")
+                || arg.contains("vsrc_amf")
+        }));
     }
 
     #[test]

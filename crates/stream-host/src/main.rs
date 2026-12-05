@@ -60,6 +60,11 @@ fn main() -> Result<()> {
     let cli = Arc::new(Cli::parse());
     // Reject an invalid override even for doctor or a caller-supplied token.
     state_dir::current()?;
+    // The encoder-only control must not read or apply another run's display
+    // recovery journal. Normal startup and desktop doctor still recover it.
+    if cli.test_pattern && matches!(cli.command, Some(Commands::Doctor)) {
+        return encoder::doctor(&cli);
+    }
     if let Err(error) = display::recover() {
         eprintln!("Display recovery still pending: {error:#}");
     }

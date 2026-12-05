@@ -174,6 +174,17 @@ cd mi-streaming
 .\scripts\start-host.ps1 -Adapter 0 -Monitor 0
 ```
 
+如果只想检查 NVIDIA 驱动、编码器和所选编码 GPU，不用连接电视，也不用打开桌面采集。解压目录包后，在包含 `mi-stream-host.exe` 和 `tools` 的目录运行：
+
+```powershell
+$ffmpeg = (Resolve-Path .\tools\ffmpeg\bin\ffmpeg.exe).Path
+.\mi-stream-host.exe --ffmpeg $ffmpeg --encoder nvenc --nvenc-gpu 0 --test-pattern doctor
+```
+
+这条命令用 FFmpeg 生成 1440p60 测试画面，验证 120 帧 HEVC，不读取桌面、不更改刷新率，也不处理以前留下的显示恢复记录。若失败，先检查包内 FFmpeg、驱动和 `--nvenc-gpu`。若通过而同一 FFmpeg、同一编码 GPU 的普通自检失败，再看桌面采集、显示预检和图像转换。普通自检会采集桌面，默认可能暂时改变刷新率；如果当前版本支持且需要保留当前刷新率，可加 `--display-refresh keep` 并使用一个新的绝对状态目录，避免处理旧恢复记录。两种输入的像素格式及处理路径不同，通过也不代表达到目标帧率或测过 Wi-Fi、电视和端到端延迟。
+
+`--adapter` 指的是 DXGI 采集显卡，`--monitor` 是该适配器上的输出，`--nvenc-gpu` 则是 NVIDIA/CUDA 编码设备索引，数字不必相同。合成自检不使用 DXGI 采集索引。
+
 运行无界面服务：
 
 ```powershell
