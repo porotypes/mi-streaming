@@ -10,6 +10,10 @@
 
 需要 Windows 10/11 x64 和匹配显卡的驱动。单文件版携带微软 Fixed Version WebView2，并使用静态 VC 运行库，不需要另行安装这两项；运行无需 Rust、Node 或 Android SDK。首次连接新电视仍需在电视端开启调试并允许这台电脑。
 
+双击后若准备工作持续约半秒，启动器会提示正在校验 EXE、等待另一启动程序、校验缓存或解包。解包进度按字节显示，其余阶段不承诺剩余时间。缓慢文件读取期间，取消会在读完当前数据块后处理；最终写入完成标记和发布缓存时不再接受取消。快速启动和 `--prepare-only` / `--package-info` 不显示准备窗口。嵌入包和缓存中的每个清单文件仍使用 SHA-256 校验。
+
+本地 `state/launcher.log` 记录交互启动的各阶段耗时。`desktop_process_start_ms` 只反映桌面进程启动调用，不代表界面已显示。运行 `scripts/test-launcher-progress.ps1` 可检查延迟提示、更新节流和分块哈希。真实 Windows 界面验证可用临时发布包测试冷启动、重复启动、同一版本双开等待、取消和同大小缓存损坏后重新准备；不要在日常使用的缓存上做破坏性测试。
+
 状态使用 `%LOCALAPPDATA%\MiStreaming\state`，通过绝对路径环境变量 `MI_STREAM_STATE_DIR` 传给 desktop/host。口令、设置、服务就绪文件、日志和显示刷新率恢复记录都在该目录，WebView 数据也在其子目录。不同版本组件共享此状态，更新 EXE 保留设置；未设置此变量的目录版仍使用运行根目录 `.mi-streaming`。分发包不携带任何用户口令、电视地址或录制数据。
 
 构建发布文件：先运行 `scripts/build.ps1`，再运行 `scripts/package.ps1 -Force`。后者默认生成 `artifacts/MiStreaming.exe`；`-DirectoryOnly` 仅生成旧式目录包，`-Zip` 可额外生成目录 ZIP。`scripts/setup-webview2.ps1` 固定并验证微软 x64 Runtime，首次构建时下载，最终 EXE 的首次启动不需要下载组件。
