@@ -36,6 +36,9 @@ pub struct Cli {
     /// UDP burst pacing ceiling; 80 fits typical 100 Mbps TV Ethernet
     #[arg(long, default_value_t = 80, global = true, value_parser=clap::value_parser!(u32).range(20..=900))]
     pub pace_mbps: u32,
+    /// Lab only: separate nonblocking PCM sender; tolerate isolated local WouldBlock
+    #[arg(long, global = true)]
+    pub test_isolated_audio: bool,
     /// Synthetic test source instead of desktop, still uses hardware encoding
     #[arg(long, global = true)]
     pub test_pattern: bool,
@@ -128,6 +131,12 @@ pub fn token_matches(expected: &str, supplied: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn isolated_audio_is_explicitly_opt_in() {
+        assert!(!Cli::parse_from(["host", "serve"]).test_isolated_audio);
+        assert!(Cli::parse_from(["host", "serve", "--test-isolated-audio"]).test_isolated_audio);
+    }
+
     use super::*;
     #[test]
     fn start_validates_resource_limits() {

@@ -1,4 +1,5 @@
 mod audio;
+mod audio_send;
 mod config;
 mod display;
 mod encoder;
@@ -304,6 +305,16 @@ fn run_session(
     udp.set_write_timeout(Some(Duration::from_millis(20)))?;
     socket2::SockRef::from(&udp).set_send_buffer_size(256 * 1024)?;
     let udp = Arc::new(udp);
+    let mut isolated_audio = if s.audio && cli.test_isolated_audio {
+        Some(
+            audio_send::IsolatedAudio::open(lines.stream.local_addr()?, udp.peer_addr()?)
+                .context("Configure experimental audio UDP socket")?,
+        )
+    } else {
+        None
+    };
+    let audio_network_failed = Arc::new(AtomicBool::new(false));
+    let audio_local_busy_drops = Arc::new(AtomicU64::new(0));
     let _display = display::RefreshGuard::acquire(cli, s.fps)?;
     let mut child = encoder::spawn(cli, s)?;
     let mut stdout = child.stdout.take().context("FFmpeg stdout")?;
@@ -315,6 +326,8 @@ fn run_session(
     let epoch = Instant::now();
     let audio_handle = if s.audio {
         let socket = udp.clone();
+        let network_failed = audio_network_failed.clone();
+        let busy_drops = audio_local_busy_drops.clone();
         let mut id = 0u32;
         Some(
             audio::spawn_loopback(stop.clone(), epoch, move |pts, data| {
@@ -327,8 +340,24 @@ fn run_session(
                     data: data.to_vec(),
                 };
                 id = id.wrapping_add(1);
-                write_packets(&f, false, |packet| socket.send(packet).map(|_| ()))
-                    .map_err(|e| e.to_string())
+                write_packets(&f, false, |packet| {
+                    let Some(isolated) = isolated_audio.as_mut() else {
+                        return socket.send(packet).map(|_| ());
+                    };
+                    match isolated.send(packet) {
+                        Ok(audio_send::Outcome::Sent) => Ok(()),
+                        Ok(audio_send::Outcome::DroppedLocalBusy) => {
+                            // Consumed this packet's sequence and timestamp; never retry.
+                            busy_drops.fetch_add(1, Ordering::Relaxed);
+                            Ok(())
+                        }
+                        Err(error) => {
+                            network_failed.store(true, Ordering::Release);
+                            Err(error)
+                        }
+                    }
+                })
+                .map_err(|e| e.to_string())
             })
             .map_err(|e| anyhow::anyhow!("System audio: {e}"))?,
         )
@@ -437,6 +466,11 @@ fn run_session(
                 bail!("Video network sender stopped");
             }
             if audio_handle.as_ref().is_some_and(|a| a.is_finished()) {
+                if audio_network_failed.load(Ordering::Acquire) {
+                    bail!(
+                        "Experimental audio network sender stopped; check the connection or disable --test-isolated-audio"
+                    );
+                }
                 bail!("System audio capture stopped; check the default playback device");
             }
             if last_ping.elapsed() > Duration::from_secs(10) {
@@ -490,6 +524,12 @@ fn run_session(
         }
     }
     let _ = log_thread.join();
+    if s.audio && cli.test_isolated_audio {
+        eprintln!(
+            "Experimental audio: {} isolated local UDP busy drops",
+            audio_local_busy_drops.load(Ordering::Relaxed)
+        );
+    }
     println!("Session {peer} ended");
     result?;
     if let Err(e) = sender_result {
