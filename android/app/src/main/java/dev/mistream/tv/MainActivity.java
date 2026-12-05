@@ -41,7 +41,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private ScrollView setupLayer;
     private TextView error, status, stats;
     private EditText host, port, token;
-    private Spinner resolution, bitrate, statsCorner;
+    private Spinner resolution, bitrate, statsCorner, wifiExperiment;
+    private WifiLab wifiLab;
     private CheckBox audio, statsEnabled, testOmitDecoderLowLatency;
     private Button connect;
     private SharedPreferences preferences;
@@ -55,7 +56,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         @Override public void run() {
             if (session != null) {
                 String value = session.stats();
-                if (showStats) stats.setText(value);
+                if (showStats) stats.setText(wifiLab == null ? value : value + "\n" + wifiLab.label());
                 handler.postDelayed(this, 1000);
             }
         }
@@ -131,6 +132,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         testOmitDecoderLowLatency.setTextColor(MUTED); testOmitDecoderLowLatency.setTextSize(13);
         testOmitDecoderLowLatency.setButtonTintList(ColorStateList.valueOf(ACCENT));
         form.addView(testOmitDecoderLowLatency, new LinearLayout.LayoutParams(-1, dp(36)));
+        wifiExperiment = spinner(new String[]{"Wi-Fi 实验：关闭（默认）", "下次手动连接：Wi-Fi 对照组",
+                "下次手动连接：请求 Wi-Fi 低延迟"});
+        form.addView(wifiExperiment, new LinearLayout.LayoutParams(-1, dp(38)));
         connect = new Button(this); connect.setText("开始串流  →"); connect.setTextSize(16); connect.setAllCaps(false);
         connect.setTypeface(null, Typeface.BOLD); connect.setBackground(buttonBackground());
         connect.setTextColor(new ColorStateList(new int[][]{new int[]{android.R.attr.state_focused}, new int[]{}}, new int[]{BACKGROUND, TEXT}));
@@ -218,7 +222,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         int height = resolution.getSelectedItemPosition() == 0 ? 1440 : 1080;
         int[] rates = {30, 20, 40, 50};
         boolean omitDecoderLowLatency = manual && testOmitDecoderLowLatency.isChecked();
-        if (manual) testOmitDecoderLowLatency.setChecked(false);
+        int wifiArm = manual ? wifiExperiment.getSelectedItemPosition() : WifiLab.OFF;
+        if (manual) {
+            testOmitDecoderLowLatency.setChecked(false);
+            wifiExperiment.setSelection(WifiLab.OFF);
+        }
         StreamSession.Config config = new StreamSession.Config(address, controlPort, secret, width, height,
                 rates[bitrate.getSelectedItemPosition()], audio.isChecked(), omitDecoderLowLatency);
         InputMethodManager keyboard = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
@@ -228,6 +236,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             @Override public void connected(String description) {
                 runOnUiThread(() -> {
                     if (generation != connectionGeneration || session == null) return;
+                    if (foreground && wifiArm > WifiLab.OFF)
+                        wifiLab = new WifiLab(MainActivity.this, handler, session, wifiArm);
                     status.setText(getString(R.string.connected_status, description));
                     handler.postDelayed(hideStatus, 4000);
                 });
@@ -257,6 +267,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         connectionGeneration++; session = null; closingSessions++; active.close(); restoreSetup(message);
     }
     private void restoreSetup(String message) {
+        endWifiLab("session_closed");
         handler.removeCallbacks(statsTick); handler.removeCallbacks(hideStatus);
         setupLayer.setVisibility(View.VISIBLE); status.setVisibility(View.GONE); stats.setVisibility(View.GONE);
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -301,7 +312,14 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
     @Override public void onBackPressed() { if (session != null) disconnect("已断开连接"); else super.onBackPressed(); }
     @Override protected void onResume() { super.onResume(); foreground = true; maybeAutoStart(); }
-    @Override protected void onPause() { foreground = false; super.onPause(); }
+    private void endWifiLab(String reason) {
+        if (wifiLab != null) { wifiLab.finish(reason); wifiLab = null; }
+    }
+    @Override protected void onPause() {
+        foreground = false;
+        endWifiLab("activity_paused");
+        super.onPause();
+    }
     @Override protected void onStop() { pendingAutoStart = false; provisioningGeneration++; disconnect("应用进入后台，已停止串流"); super.onStop(); }
     @Override protected void onDestroy() { disconnect("已停止串流"); handler.removeCallbacksAndMessages(null); super.onDestroy(); }
     @Override public void surfaceCreated(SurfaceHolder holder) { maybeAutoStart(); }

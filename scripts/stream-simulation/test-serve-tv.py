@@ -108,6 +108,7 @@ def run(directory, host, port, seconds):
     output = host.stdout.read()
     print(output, end="")
     assert f"Sent {60 * seconds}/{60 * seconds} complete frames" in output
+    assert re.search(r"Host last-UDP-send gap P99 [0-9.]+ ms", output)
     path = Path(directory)
     replay, hevc = path / "udp.bin", path / "received.hevc"
     with replay.open("wb") as f:

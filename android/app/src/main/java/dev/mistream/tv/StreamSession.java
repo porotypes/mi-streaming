@@ -163,6 +163,29 @@ final class StreamSession implements AutoCloseable {
 
     private void fail(String message) { if (running) { failure = message; close(); } }
 
+    boolean isRunning() { return running; }
+    InetAddress localAddress() {
+        Socket socket = tcp;
+        return socket != null && socket.isConnected() && !socket.isClosed() ? socket.getLocalAddress() : null;
+    }
+    void setLabWindow(WifiLabWindow window) { packetStats.labWindow = window; }
+
+    record LabCounts(long delivered, long submitted, long expected, long missing) {
+        String since(LabCounts baseline) {
+            return "delivered_approx=" + (delivered - baseline.delivered)
+                    + " submitted_approx=" + (submitted - baseline.submitted)
+                    + " observed_packets_finalized=" + (expected - baseline.expected)
+                    + " missing_packets_finalized=" + (missing - baseline.missing);
+        }
+    }
+    LabCounts labCounts() {
+        VideoAssembler assembly = assembler;
+        VideoDecoder video = decoder;
+        VideoPacketStats.Snapshot packets = packetStats.snapshot();
+        return new LabCounts(assembly == null ? 0 : assembly.delivered,
+                video == null ? 0 : video.counters().submitted, packets.expected, packets.missing);
+    }
+
     String stats() {
         long now = System.nanoTime(), bytes = receivedBytes;
         VideoDecoder video = decoder;

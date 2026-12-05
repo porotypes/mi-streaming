@@ -28,6 +28,8 @@ final class VideoPacketStats {
     private boolean haveNewest;
     private long newest;
     private long nextExpiryNs = Long.MAX_VALUE;
+    interface CompletionObserver { void complete(long now); }
+    volatile CompletionObserver labWindow;
     private volatile Snapshot snapshot = new Snapshot(0, 0);
 
     Snapshot snapshot() { return snapshot; }
@@ -50,7 +52,12 @@ final class VideoPacketStats {
             nextExpiryNs = Math.min(nextExpiryNs, now + WINDOW_NS);
         }
         if (frame.count != packet.count || frame.size != packet.size || frame.pts != packet.pts) return;
-        if (!packet.parity()) frame.seen.set(packet.index);
+        if (!packet.parity()) {
+            CompletionObserver lab = labWindow;
+            boolean newForLab = lab != null && !frame.seen.get(packet.index);
+            frame.seen.set(packet.index);
+            if (newForLab && frame.seen.cardinality() == frame.count) lab.complete(now);
+        }
         if (!advances) return;
         Iterator<java.util.Map.Entry<Long, Frame>> iterator = pending.entrySet().iterator();
         while (iterator.hasNext()) {

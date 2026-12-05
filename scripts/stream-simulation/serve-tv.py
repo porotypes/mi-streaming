@@ -132,6 +132,7 @@ def serve(connection, peer, frames, token, pace_mbps):
             start = time.monotonic() + 0.25
             next_packet = start
             tail = []
+            finished = []
             try:
                 for index, frame in enumerate(frames):
                     frame_due = start + index / FPS
@@ -143,7 +144,9 @@ def serve(connection, peer, frames, token, pace_mbps):
                         # old pacing credit after a stall; at most one packet is due now.
                         next_packet = max(time.monotonic(),
                                           next_packet + len(packet) * 8 / (pace_mbps * 1e6))
-                    tail.append((time.monotonic() - frame_due) * 1000)
+                    sent_at = time.monotonic()
+                    finished.append(sent_at)
+                    tail.append((sent_at - frame_due) * 1000)
                 control.wait(max(start + duration, time.monotonic()) + 1)
             finally:
                 if tail:
@@ -152,6 +155,13 @@ def serve(connection, peer, frames, token, pace_mbps):
                           f"scheduled frame start to last UDP send P95 {p95:.1f} ms, "
                           f"max {max(tail):.1f} ms; "
                           f"{sum(ms > 1000 / FPS for ms in tail)} exceeded one frame period",
+                          flush=True)
+                if len(finished) > 1:
+                    gaps = sorted((b - a) * 1000 for a, b in zip(finished, finished[1:]))
+                    p99 = gaps[math.ceil(0.99 * len(gaps)) - 1]
+                    print(f"Host last-UDP-send gap P99 {p99:.1f} ms, "
+                          f"max {gaps[-1]:.1f} ms; "
+                          f"{sum(ms > 2000 / FPS for ms in gaps)} exceeded two periods",
                           flush=True)
     except EndSession as stop:
         print(stop, flush=True)

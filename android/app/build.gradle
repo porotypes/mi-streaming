@@ -81,3 +81,21 @@ tasks.register('compileDecoderRecoveryTest', JavaCompile) {
     sourceCompatibility = '17'
     targetCompatibility = '17'
 }
+
+// Receiver completion cadence is verified without Wi-Fi hardware or an emulator.
+tasks.register('wifiLabTest', JavaExec) {
+    dependsOn 'compileWifiLabTest'
+    classpath = files(layout.buildDirectory.dir('wifi-lab-test'))
+    mainClass = 'dev.mistream.tv.WifiLabWindowTest'
+}
+tasks.register('compileWifiLabTest', JavaCompile) {
+    source = files('src/main/java/dev/mistream/tv/Wire.java',
+            'src/main/java/dev/mistream/tv/VideoPacketStats.java',
+            'src/main/java/dev/mistream/tv/WifiLabWindow.java',
+            'src/test/java/dev/mistream/tv/WifiLabWindowTest.java')
+    classpath = files()
+    destinationDirectory = layout.buildDirectory.dir('wifi-lab-test')
+    options.encoding = 'UTF-8'
+    sourceCompatibility = '17'
+    targetCompatibility = '17'
+}
