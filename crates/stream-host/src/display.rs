@@ -44,6 +44,44 @@ fn approved_refresh<T>(
     }
 }
 
+#[cfg(any(windows, test))]
+#[path = "display_targets.rs"]
+mod targets;
+
+#[cfg(any(windows, test))]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RecoveryRecord<M> {
+    pid: u32,
+    device: String,
+    // Old records decode but must not restore an unbound source.
+    #[serde(default)]
+    targets: Option<targets::TargetSet>,
+    original: M,
+    applied: M,
+}
+
+#[cfg(any(windows, test))]
+fn recover_record<M: serde::de::DeserializeOwned>(
+    path: &std::path::Path,
+    owner_alive: impl FnOnce(u32) -> bool,
+    restore: impl FnOnce(&RecoveryRecord<M>) -> Result<()>,
+) -> Result<()> {
+    use anyhow::Context;
+    use std::{fs, io};
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let record: RecoveryRecord<M> =
+        serde_json::from_slice(&bytes).context("Read display recovery record")?;
+    if owner_alive(record.pid) {
+        return Ok(());
+    }
+    restore(&record)?;
+    fs::remove_file(path).context("Remove display recovery record")
+}
+
 #[cfg(windows)]
 mod platform {
     use super::*;
@@ -115,13 +153,7 @@ mod platform {
         }
     }
 
-    #[derive(Serialize, Deserialize)]
-    struct Journal {
-        pid: u32,
-        device: String,
-        original: Mode,
-        applied: Mode,
-    }
+    type Journal = RecoveryRecord<Mode>;
 
     fn publish_journal(path: &Path, journal: &Journal) -> Result<()> {
         fs::create_dir_all(path.parent().unwrap())?;
@@ -233,32 +265,59 @@ mod platform {
         result.is_err() || code == STILL_ACTIVE.0 as u32
     }
 
+    fn bound_mode(
+        device: &str,
+        expected: Mode,
+        targets: Option<&targets::TargetSet>,
+    ) -> Option<DEVMODEW> {
+        targets::bound_mode(
+            targets,
+            || {
+                current(device)
+                    .ok()
+                    .filter(|mode| Mode::of(mode) == expected)
+            },
+            || targets::active(device),
+        )
+    }
+
     fn restore(journal: &Journal) -> Result<()> {
-        let now = current(&journal.device)?;
-        if Mode::of(&now) != journal.applied {
-            eprintln!("Display mode changed externally; keeping the current mode");
+        let binding = journal.targets.as_ref();
+        let device = &journal.device;
+        let Some(now) = bound_mode(device, journal.applied, binding) else {
+            eprintln!("Skipping display restore: mode or monitor binding could not be verified");
+            return Ok(());
+        };
+        let old = journal.original;
+        let supported = modes(device).iter().any(|m| {
+            let candidate = Mode::of(m);
+            candidate.same_format(old) && candidate.hz == old.hz
+        });
+        if bound_mode(device, journal.applied, binding).is_none() {
+            eprintln!("Skipping display restore: mode or monitor binding changed");
             return Ok(());
         }
-        let old = journal.original;
         ensure!(
-            modes(&journal.device).iter().any(|m| {
-                let candidate = Mode::of(m);
-                candidate.same_format(old) && candidate.hz == old.hz
-            }),
+            supported,
             "Original display mode is no longer available; leaving recovery record"
         );
         let mut target = now;
         target.dmDisplayFrequency = old.hz;
         target.dmFields |= DM_DISPLAYFREQUENCY;
-        let test = test_mode(&journal.device, &target);
+        let test = test_mode(device, &target);
+        if bound_mode(device, journal.applied, binding).is_none() {
+            eprintln!("Skipping display restore: mode or monitor binding changed during preflight");
+            return Ok(());
+        }
         ensure!(
             test == DISP_CHANGE_SUCCESSFUL,
             "Display rejected the original refresh mode (test code {})",
             test.0
         );
-        apply_mode(&journal.device, &target)?;
+        apply_mode(device, &target)?;
+        // The check and write are separate Win32 calls; we cannot lock hotplug.
         ensure!(
-            Mode::of(&current(&journal.device)?) == old,
+            bound_mode(device, old, binding).is_some(),
             "Display did not restore its original mode"
         );
         eprintln!("Restored {} to {} Hz", journal.device, old.hz);
@@ -272,18 +331,7 @@ mod platform {
     }
 
     fn recover_path(path: &Path) -> Result<()> {
-        let bytes = match fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error.into()),
-        };
-        let journal: Journal =
-            serde_json::from_slice(&bytes).context("Read display recovery record")?;
-        if owner_alive(journal.pid) {
-            return Ok(());
-        }
-        restore(&journal)?;
-        fs::remove_file(path).context("Remove display recovery record")
+        recover_record(path, owner_alive, restore)
     }
 
     pub struct RefreshGuard {
@@ -299,20 +347,26 @@ mod platform {
             if cli.test_pattern {
                 return Ok(guard);
             }
+            if cli.display_refresh == DisplayRefresh::Keep {
+                // A prior recovery is attempted at host startup. Do not let a
+                // pending record prevent a session that requests no mode write.
+                return Ok(guard);
+            }
             recover_path(&guard.journal_path)?;
             ensure!(
                 !guard.journal_path.try_exists()?,
                 "Another streaming host still owns the display recovery record"
             );
             let device = device(cli)?;
-            let original = current(&device)?;
+            let Some(binding) = targets::active(&device) else {
+                eprintln!("Keeping display refresh: active monitor binding could not be verified");
+                return Ok(guard);
+            };
+            let Ok(original) = current(&device) else {
+                eprintln!("Keeping display refresh: current mode could not be verified");
+                return Ok(guard);
+            };
             let before = Mode::of(&original);
-            if cli.display_refresh == DisplayRefresh::Keep {
-                eprintln!(
-                    "Keeping capture display {device} at {} Hz; stream target remains {fps} fps",
-                    before.hz
-                );
-            }
             let Some(target) = approved_refresh(
                 cli.display_refresh,
                 || {
@@ -347,12 +401,16 @@ mod platform {
                     Some(target)
                 },
                 |mode| {
+                    if bound_mode(&device, before, Some(&binding)).is_none() {
+                        eprintln!("Keeping display refresh: mode or monitor binding changed");
+                        return Ok(false);
+                    }
                     let test = test_mode(&device, mode);
-                    if test == DISP_CHANGE_SUCCESSFUL || test == DISP_CHANGE_BADMODE {
-                        ensure!(
-                            Mode::of(&current(&device)?) == before,
-                            "Capture display mode changed during refresh preflight"
+                    if bound_mode(&device, before, Some(&binding)).is_none() {
+                        eprintln!(
+                            "Keeping display refresh: mode or monitor binding changed during preflight"
                         );
+                        return Ok(false);
                     }
                     if test == DISP_CHANGE_BADMODE {
                         eprintln!(
@@ -375,16 +433,33 @@ mod platform {
             let journal = Journal {
                 pid: std::process::id(),
                 device,
+                targets: Some(binding),
                 original: before,
                 applied: Mode::of(&target),
             };
             publish_journal(&guard.journal_path, &journal)?;
+            if bound_mode(&journal.device, before, journal.targets.as_ref()).is_none() {
+                // We never attempted a write, so this record must not restore.
+                fs::remove_file(&guard.journal_path)
+                    .context("Remove unused display recovery record")?;
+                eprintln!("Keeping display refresh: mode or monitor binding changed before apply");
+                return Ok(guard);
+            }
             // Install RAII before the mode switch: all subsequent error exits restore.
             guard.journal = Some(journal);
             let journal = guard.journal.as_ref().unwrap();
             apply_mode(&journal.device, &target)?;
+            let confirmed = current(&journal.device);
+            if targets::active(&journal.device).as_ref() != journal.targets.as_ref() {
+                // Do not claim that a new topology inherited the applied mode.
+                // Drop (or crash recovery) must verify the original binding again.
+                eprintln!(
+                    "Monitor binding changed during refresh apply; continuing at the current mode"
+                );
+                return Ok(guard);
+            }
             ensure!(
-                Mode::of(&current(&journal.device)?) == journal.applied,
+                Mode::of(&confirmed?) == journal.applied,
                 "Display refresh switch was not confirmed"
             );
             eprintln!(
@@ -501,6 +576,8 @@ mod platform {
             let journal: Journal =
                 serde_json::from_slice(&fs::read(journal_path().unwrap()).unwrap()).unwrap();
             assert_eq!(journal.pid, crash.child.id());
+            assert!(journal.targets.is_some());
+            assert!(targets::active(&device).as_ref() == journal.targets.as_ref());
             assert_ne!(applied.hz, original.hz);
             recover().unwrap(); // A second process must leave the active owner alone.
             assert_eq!(Mode::of(&current(&device).unwrap()), applied);
@@ -541,6 +618,65 @@ pub fn recover() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn crash_recovery_leaves_live_record_and_retires_unbound_legacy_record() {
+        use std::fs;
+
+        let path = std::env::temp_dir().join(format!(
+            "mi-stream-recovery-test-{}-{:016x}.json",
+            std::process::id(),
+            crate::random_u64().unwrap(),
+        ));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        let cleanup = Cleanup(path);
+        let path = &cleanup.0;
+        fs::write(
+            path,
+            br#"{"pid":123,"device":"source1","original":144,"applied":120}"#,
+        )
+        .unwrap();
+
+        recover_record::<u32>(
+            path,
+            |pid| pid == 123,
+            |_| panic!("live owner's recovery callback ran"),
+        )
+        .unwrap();
+        assert!(path.exists());
+
+        recover_record::<u32>(
+            path,
+            |_| false,
+            |_| anyhow::bail!("simulated transient write failure"),
+        )
+        .unwrap_err();
+        assert!(path.exists());
+
+        recover_record::<u32>(
+            path,
+            |_| false,
+            |record| {
+                assert_eq!(record.applied, 120);
+                assert!(
+                    targets::bound_mode(
+                        record.targets.as_ref(),
+                        || -> Option<u32> { panic!("legacy record read mode") },
+                        || panic!("legacy record queried monitor identity"),
+                    )
+                    .is_none()
+                );
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!path.exists());
+    }
+
     #[test]
     fn preserves_aligned_rates_and_nominal_ntsc_rates() {
         for hz in [59, 60, 119, 120, 180, 240] {
