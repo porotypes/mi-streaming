@@ -1,4 +1,5 @@
 mod audio;
+mod capture_error;
 mod config;
 mod display;
 mod encoder;
@@ -216,6 +217,33 @@ impl Lines {
     fn error(&mut self, message: impl std::fmt::Display) {
         let _ = self.send(json!({"type":"error","message":message.to_string()}));
     }
+
+    fn final_error(&mut self, message: impl std::fmt::Display) {
+        // Write the complete terminal record before the TCP half-close. A
+        // heartbeat may already be in flight; closing with unread input can
+        // reset TCP before the peer consumes the reason.
+        let mut payload = json!({"type":"error","message":message.to_string()})
+            .to_string()
+            .into_bytes();
+        payload.push(b'\n');
+        if self.stream.write_all(&payload).is_err()
+            || self.stream.shutdown(Shutdown::Write).is_err()
+        {
+            return;
+        }
+        let until = Instant::now() + Duration::from_millis(40);
+        let mut discard = [0u8; 512];
+        while Instant::now() < until {
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || self.stream.set_read_timeout(Some(remaining)).is_err() {
+                break;
+            }
+            match self.stream.read(&mut discard) {
+                Ok(1..) => {}
+                _ => break,
+            }
+        }
+    }
 }
 
 fn client(
@@ -269,15 +297,40 @@ fn client(
     let _active = ActiveGuard(active);
     let result = run_session(&mut lines, peer, cli, &start, shutdown);
     if let Err(e) = &result {
-        lines.error(format!("{e:#}"));
+        lines.final_error(format!("{e:#}"));
+    } else {
+        let _ = lines.stream.shutdown(Shutdown::Both);
     }
-    let _ = lines.stream.shutdown(Shutdown::Both);
     result
 }
 
 struct Capture {
     child: Arc<Mutex<std::process::Child>>,
 }
+impl Capture {
+    fn give_stderr_time_to_finish(&self) {
+        // The child can close stdout first, then emit the fatal diagnostic.
+        // Never wait indefinitely for a broken child before the usual kill/reap.
+        let deadline = Instant::now() + Duration::from_millis(80);
+        while Instant::now() < deadline {
+            let Ok(mut child) = self.child.lock() else {
+                break;
+            };
+            if !matches!(child.try_wait(), Ok(None)) {
+                break;
+            }
+            drop(child);
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum SessionEnd {
+    Normal,
+    VideoWorkersEnded,
+}
+
 impl Drop for Capture {
     fn drop(&mut self) {
         if let Ok(mut c) = self.child.lock() {
@@ -305,7 +358,7 @@ fn run_session(
     socket2::SockRef::from(&udp).set_send_buffer_size(256 * 1024)?;
     let udp = Arc::new(udp);
     let _display = display::RefreshGuard::acquire(cli, s.fps)?;
-    let mut child = encoder::spawn(cli, s)?;
+    let (mut child, selected_encoder) = encoder::spawn(cli, s)?;
     let mut stdout = child.stdout.take().context("FFmpeg stdout")?;
     let stderr = child.stderr.take().context("FFmpeg stderr")?;
     let capture = Capture {
@@ -335,24 +388,27 @@ fn run_session(
     } else {
         None
     };
-    let stderr_tail = Arc::new(Mutex::new(String::new()));
-    let tail = stderr_tail.clone();
+    let test_pattern = cli.test_pattern;
     let log_thread = thread::spawn(move || {
         use std::io::BufRead;
-        for l in std::io::BufReader::new(stderr)
-            .lines()
-            .map_while(std::result::Result::ok)
+        let mut diagnostics =
+            capture_error::CaptureDiagnostics::new(selected_encoder, test_pattern);
+        for raw in std::io::BufReader::new(stderr)
+            .split(b'\n')
+            .map_while(Result::ok)
         {
-            eprintln!("FFmpeg: {l}");
-            if let Ok(mut t) = tail.lock() {
-                *t = l.chars().take(512).collect();
-            }
+            let line = String::from_utf8_lossy(&raw);
+            diagnostics.observe(&line);
+            eprintln!("FFmpeg: {line}");
         }
+        diagnostics.cause()
     });
     let last_frame = Arc::new(AtomicU64::new(0));
     let frames = Arc::new(AtomicU64::new(0));
     let bytes = Arc::new(AtomicU64::new(0));
     let queue = Arc::new(video_queue::VideoQueue::default());
+    let capture_done = Arc::new(AtomicBool::new(false));
+    let reader_done = capture_done.clone();
     let (alive, stop_video, capture_queue) = (last_frame.clone(), stop.clone(), queue.clone());
     // Drain FFmpeg continuously. UDP pacing must never retain a capture surface
     // by blocking the small OS stdout pipe behind a large keyframe.
@@ -384,6 +440,7 @@ fn run_session(
             }
             Ok(())
         })();
+        reader_done.store(true, Ordering::Release);
         capture_queue.close();
         result
     });
@@ -401,8 +458,10 @@ fn run_session(
             if stop_send.load(Ordering::Relaxed) {
                 break;
             }
-            write_packets(&f, true, |packet| {
+            let mut cancelled = false;
+            let sent = write_packets(&f, true, |packet| {
                 if stop_send.load(Ordering::Relaxed) {
+                    cancelled = true;
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::Interrupted,
                         "Session stopped",
@@ -410,14 +469,18 @@ fn run_session(
                 }
                 pacer.wait(packet.len());
                 socket.send(packet).map(|_| ())
-            })?;
+            });
+            if cancelled {
+                break;
+            }
+            sent?;
             frames_out.fetch_add(1, Ordering::Relaxed);
             bytes_out.fetch_add(f.data.len() as u64, Ordering::Relaxed);
         }
         Ok(())
     });
     // From this point all exit paths converge on teardown, including TCP write errors.
-    let result = (|| -> Result<()> {
+    let result = (|| -> Result<SessionEnd> {
         lines.send(json!({"type":"started","session_id":format!("{session_id:016x}"),"width":s.width,"height":s.height,"fps":s.fps,"bitrate_mbps":s.bitrate_mbps,"audio":s.audio,"audio_rate":48000,"audio_channels":2}))?;
         println!(
             "Streaming to {peer}: {}x{}@{} {} Mbps audio={}",
@@ -430,21 +493,6 @@ fn run_session(
             if shutdown.load(Ordering::Relaxed) {
                 break;
             }
-            if video.is_finished() {
-                bail!("Video pipeline stopped: {}", stderr_tail.lock().unwrap());
-            }
-            if sender.is_finished() {
-                bail!("Video network sender stopped");
-            }
-            if audio_handle.as_ref().is_some_and(|a| a.is_finished()) {
-                bail!("System audio capture stopped; check the default playback device");
-            }
-            if last_ping.elapsed() > Duration::from_secs(10) {
-                bail!("TV heartbeat timed out");
-            }
-            if epoch.elapsed().as_millis() as u64 > last_frame.load(Ordering::Relaxed) + 8000 {
-                bail!("Encoder produced no video for 8 seconds");
-            }
             match lines.read()? {
                 Input::Closed => break,
                 Input::Tick => {}
@@ -456,6 +504,23 @@ fn run_session(
                     Some("stop") => break,
                     _ => bail!("Unknown control message"),
                 },
+            }
+            // Check Stop/closed control first. A sender finishing on queue
+            // closure is not itself evidence of a network error.
+            if shutdown.load(Ordering::Relaxed) {
+                break;
+            }
+            if capture_done.load(Ordering::Acquire) || video.is_finished() || sender.is_finished() {
+                return Ok(SessionEnd::VideoWorkersEnded);
+            }
+            if audio_handle.as_ref().is_some_and(|a| a.is_finished()) {
+                bail!("System audio capture stopped; check the default playback device");
+            }
+            if last_ping.elapsed() > Duration::from_secs(10) {
+                bail!("TV heartbeat timed out");
+            }
+            if epoch.elapsed().as_millis() as u64 > last_frame.load(Ordering::Relaxed) + 8000 {
+                bail!("Encoder produced no video for 8 seconds");
             }
             if last_log.elapsed() > Duration::from_secs(2) {
                 let f = frames.load(Ordering::Relaxed);
@@ -471,10 +536,15 @@ fn run_session(
                 last_log = Instant::now();
             }
         }
-        Ok(())
+        Ok(SessionEnd::Normal)
     })();
+    let unexpected_capture_end =
+        matches!(result, Ok(SessionEnd::VideoWorkersEnded)) && capture_done.load(Ordering::Acquire);
     stop.store(true, Ordering::Relaxed);
     queue.close();
+    if unexpected_capture_end && selected_encoder == config::Encoder::Nvenc && !test_pattern {
+        capture.give_stderr_time_to_finish();
+    }
     drop(capture); // unblock encoder pipe before joining reader
     let video_result = video
         .join()
@@ -489,16 +559,24 @@ fn run_session(
             _ => {}
         }
     }
-    let _ = log_thread.join();
+    let capture_cause = log_thread.join().unwrap_or(None);
     println!("Session {peer} ended");
-    result?;
-    if let Err(e) = sender_result {
+    if let Err(e) = &sender_result {
         eprintln!("Sender ended: {e:#}");
     }
-    if let Err(e) = video_result
+    if let Err(e) = &video_result
         && !shutdown.load(Ordering::Relaxed)
     {
         eprintln!("Video ended: {e:#}");
+    }
+    if matches!(result?, SessionEnd::VideoWorkersEnded) && !shutdown.load(Ordering::Relaxed) {
+        if sender_result.is_err() {
+            bail!("Video network sender stopped");
+        }
+        if let Some(cause) = capture_cause {
+            bail!("{}", cause.message());
+        }
+        bail!("Video pipeline stopped; check the PC log");
     }
     Ok(())
 }
@@ -536,6 +614,27 @@ impl Pacer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn terminal_error_survives_unread_control_heartbeats() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        peer.write_all(b"{\"type\":\"ping\"}\n{\"type\":\"ping\"}\n")
+            .unwrap();
+        let reporter = thread::spawn(move || {
+            Lines::new(server).unwrap().final_error("fixed diagnostic");
+        });
+        let mut message = String::new();
+        peer.read_to_string(&mut message).unwrap();
+        peer.shutdown(Shutdown::Write).unwrap();
+        reporter.join().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(message.trim()).unwrap(),
+            json!({"type": "error", "message": "fixed diagnostic"})
+        );
+    }
+
     #[test]
     fn pacing_preserves_small_oversleep_credit() {
         let mut p = Pacer::new(80);

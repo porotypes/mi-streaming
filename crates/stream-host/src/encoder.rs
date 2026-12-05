@@ -316,7 +316,7 @@ fn check_bitstream(output: &[u8], expected_frames: usize) -> Result<()> {
     Ok(())
 }
 
-pub fn spawn(cli: &Cli, s: &Start) -> Result<Child> {
+pub fn spawn(cli: &Cli, s: &Start) -> Result<(Child, Encoder)> {
     let encoder = probe(cli, s)?;
     eprintln!("Selected {} after hardware encode probe", encoder.label());
     command(&cli.ffmpeg)
@@ -326,6 +326,7 @@ pub fn spawn(cli: &Cli, s: &Start) -> Result<Child> {
         .stderr(Stdio::piped())
         .spawn()
         .context("Start FFmpeg; run scripts/setup-ffmpeg.ps1 first or specify --ffmpeg")
+        .map(|child| (child, encoder))
 }
 
 pub fn command(path: &Path) -> Command {

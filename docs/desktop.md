@@ -27,6 +27,8 @@
 .\mi-stream-host.exe --encoder nvenc doctor
 ```
 
+Windows 桌面采集在播放中若收到明确的 D3D11 Desktop Duplication `DXGI_ERROR_ACCESS_LOST`，电视会提示检查所选显示器是否仍连接、桌面是否解锁，然后重新连接。这种错误与 NVENC 编码错误或网络发送失败不同，也不能据此推断是哪个显示事件造成的。本次只改诊断，不自动重启采集、修改显示模式或切换显示器。运行时原始 FFmpeg 日志仍保留在电脑端。
+
 AMD 使用 `--encoder amf`。多显卡/显示器可传入 `--adapter N --monitor N`；适配器编号的含义以所选后端为准，先用 `doctor` 验证实际采集路径。RTX 4070 Ti 使用 NVIDIA HEVC NVENC。电视仍接收 HEVC Main 8-bit SDR，不要求 AV1 解码。
 
 ## 回归检查清单
