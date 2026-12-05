@@ -69,6 +69,7 @@ namespace MiStreaming.SingleFile
             bool prepareOnly = args.Length == 1 && args[0] == "--prepare-only";
             bool packageInfo = args.Length == 1 && args[0] == "--package-info";
             bool headless = prepareOnly || packageInfo;
+            LaunchProgress progress = headless ? null : new LaunchProgress();
             try
             {
                 if (!Environment.Is64BitOperatingSystem || !Environment.Is64BitProcess)
@@ -77,7 +78,8 @@ namespace MiStreaming.SingleFile
                 packagesRoot = Path.Combine(applicationRoot, "packages");
                 stateRoot = Path.Combine(applicationRoot, "state");
                 logPath = Path.Combine(stateRoot, "launcher.log");
-                using (Package package = OpenPackage())
+                Phase(progress, "embedded_verify", "正在校验 EXE 内嵌文件…");
+                using (Package package = OpenPackage(progress))
                 {
                     string cache = Path.Combine(packagesRoot, package.Hash);
                     if (packageInfo)
@@ -94,7 +96,7 @@ namespace MiStreaming.SingleFile
                     EnsureDirectory(applicationRoot, applicationRoot);
                     EnsureDirectory(packagesRoot, applicationRoot);
                     EnsureDirectory(stateRoot, applicationRoot);
-                    bool reused = Prepare(package, cache, headless);
+                    bool reused = Prepare(package, cache, progress);
                     if (prepareOnly)
                     {
                         Console.WriteLine(Json.Serialize(new {
@@ -103,18 +105,22 @@ namespace MiStreaming.SingleFile
                         }));
                         return 0;
                     }
+                    if (progress != null) progress.BeforeDesktop();
                     Launch(cache, args);
+                    if (progress != null) progress.Report("desktop_process_started");
                 }
                 return 0;
             }
             catch (OperationCanceledException)
             {
+                if (progress != null) progress.Report("cancelled");
                 Log("准备已取消。");
                 if (headless) Console.Error.WriteLine("Mi Streaming: preparation cancelled");
                 return 2;
             }
             catch (Exception error)
             {
+                if (progress != null) progress.Report("failed");
                 Log(error.ToString());
                 string message = "Mi Streaming 无法启动。\r\n\r\n" + error.Message;
                 if (!String.IsNullOrEmpty(logPath)) message += "\r\n\r\n诊断日志：" + logPath;
@@ -131,7 +137,7 @@ namespace MiStreaming.SingleFile
             return stream;
         }
 
-        private static Package OpenPackage()
+        private static Package OpenPackage(LaunchProgress progress)
         {
             Package package = new Package();
             try
@@ -139,7 +145,7 @@ namespace MiStreaming.SingleFile
                 using (Stream stream = Resource())
                 {
                     package.CompressedBytes = stream.Length;
-                    package.Hash = Hash(stream);
+                    package.Hash = Hash(stream, progress);
                 }
                 package.Stream = Resource();
                 package.Zip = new ZipArchive(package.Stream, ZipArchiveMode.Read, true);
@@ -148,6 +154,7 @@ namespace MiStreaming.SingleFile
                 Dictionary<string, bool> allNames = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
                 foreach (ZipArchiveEntry entry in package.Zip.Entries)
                 {
+                    Pulse(progress);
                     bool directory = entry.FullName.EndsWith("/", StringComparison.Ordinal);
                     string name = NormalizeRelative(entry.FullName, directory);
                     if (allNames.ContainsKey(name)) throw new InvalidDataException("安装文件含重复路径：" + name);
@@ -173,6 +180,7 @@ namespace MiStreaming.SingleFile
                 }
                 foreach (string name in allNames.Keys)
                 {
+                    Pulse(progress);
                     int slash = name.LastIndexOf('/');
                     while (slash >= 0)
                     {
@@ -187,8 +195,8 @@ namespace MiStreaming.SingleFile
                     || manifestEntry.Length > MaxManifestBytes)
                     throw new InvalidDataException("安装清单不存在或大小异常。");
                 byte[] manifestBytes;
-                using (Stream stream = manifestEntry.Open()) manifestBytes = ReadSmall(stream, MaxManifestBytes);
-                using (MemoryStream stream = new MemoryStream(manifestBytes, false)) package.ManifestHash = Hash(stream);
+                using (Stream stream = manifestEntry.Open()) manifestBytes = ReadSmall(stream, MaxManifestBytes, progress);
+                using (MemoryStream stream = new MemoryStream(manifestBytes, false)) package.ManifestHash = Hash(stream, progress);
                 string manifestText = new UTF8Encoding(false, true).GetString(manifestBytes).TrimStart('\ufeff');
                 Manifest manifest = Json.Deserialize<Manifest>(manifestText);
                 if (manifest == null || manifest.package != "MiStreaming" || manifest.files == null
@@ -197,6 +205,7 @@ namespace MiStreaming.SingleFile
                 package.Files = new Dictionary<string, FileRecord>(StringComparer.OrdinalIgnoreCase);
                 foreach (FileRecord file in manifest.files)
                 {
+                    Pulse(progress);
                     if (file == null) throw new InvalidDataException("安装清单含空条目。");
                     string name = NormalizeRelative(file.path, false);
                     ZipArchiveEntry entry;
@@ -218,45 +227,46 @@ namespace MiStreaming.SingleFile
             catch { package.Dispose(); throw; }
         }
 
-        private static bool Prepare(Package package, string cache, bool headless)
+        private static bool Prepare(Package package, string cache, LaunchProgress progress)
         {
+            Phase(progress, "mutex_wait", "正在等待其他启动程序完成准备…");
             string sid = WindowsIdentity.GetCurrent().User.Value;
             // The per-user cache is shared across interactive/RDP sessions.
             // A named mutex (unlike a file mapping) may use Global without elevation.
             using (Mutex mutex = new Mutex(false, @"Global\MiStreaming-Package-" + sid + "-" + package.Hash))
             {
                 bool acquired = false;
-                PreparationWindow progress = null;
                 string staging = null;
                 try
                 {
-                    if (!headless && !Directory.Exists(cache)) progress = new PreparationWindow();
                     while (!acquired)
                     {
                         try { acquired = mutex.WaitOne(100); }
                         catch (AbandonedMutexException) { acquired = true; }
-                        Progress(progress, "正在等待安装文件准备完成…", 0);
+                        if (!acquired) Pulse(progress);
                     }
                     RejectReparseChain(cache, applicationRoot);
                     if (Directory.Exists(cache))
                     {
+                        Phase(progress, "cache_verify", "正在校验已缓存的应用文件…");
                         string invalid;
                         if (ValidateCache(package, cache, false, progress, out invalid)) return true;
                         Log("缓存未通过校验，重新准备：" + invalid);
                         // Keep the damaged generated version for inspection, rather than
                         // deleting files which may still be in use by another desktop.
-                        CheckTree(cache, package, true);
+                        CheckTree(cache, package, true, progress);
                         string preserved = cache + ".invalid-" + Guid.NewGuid().ToString("N");
                         Directory.Move(cache, preserved);
                     }
                     else if (File.Exists(cache)) throw new IOException("缓存路径被同名文件占用：" + cache);
-                    if (!headless && progress == null) progress = new PreparationWindow();
+                    Phase(progress, "extract", "正在解包应用文件…", 0);
                     staging = Path.Combine(packagesRoot, package.Hash + ".staging-" + Guid.NewGuid().ToString("N"));
                     EnsureDirectory(staging, applicationRoot);
                     long extracted = 0;
                     byte[] buffer = new byte[128 * 1024];
                     foreach (KeyValuePair<string, ZipArchiveEntry> item in package.Entries)
                     {
+                        Pulse(progress);
                         string destination = Contained(staging, item.Key);
                         EnsureDirectory(Path.GetDirectoryName(destination), staging);
                         RejectReparseChain(destination, staging);
@@ -271,16 +281,16 @@ namespace MiStreaming.SingleFile
                                 if (copied > item.Value.Length) throw new InvalidDataException("安装文件长度超出清单：" + item.Key);
                                 output.Write(buffer, 0, count);
                                 extracted += count;
-                                Progress(progress, "首次运行，正在准备应用文件…",
-                                    (int)(extracted * 65 / Math.Max(1, package.ExpandedBytes)));
+                                Pulse(progress, (int)(extracted * 100 / Math.Max(1, package.ExpandedBytes)));
                             }
                             if (copied != item.Value.Length) throw new InvalidDataException("安装文件不完整：" + item.Key);
                         }
                     }
+                    Phase(progress, "extracted_verify", "正在校验新解包的应用文件…");
                     string failure;
                     if (!ValidateCache(package, staging, true, progress, out failure))
                         throw new InvalidDataException("解包校验失败：" + failure);
-                    Progress(progress, "正在配置内置浏览器…", 96);
+                    if (progress != null) progress.BeginCommit();
                     ConfigureRuntimeAcl(Contained(staging, "tools/webview2"));
                     // Only a complete, hash-verified and ACL-configured tree is ready.
                     File.WriteAllText(Path.Combine(staging, ReadyName), Json.Serialize(new ReadyRecord {
@@ -289,7 +299,6 @@ namespace MiStreaming.SingleFile
                     RejectReparseChain(cache, applicationRoot);
                     Directory.Move(staging, cache);
                     staging = null;
-                    Progress(progress, "准备完成", 100);
                     return false;
                 }
                 finally
@@ -299,18 +308,17 @@ namespace MiStreaming.SingleFile
                         try { DeleteOwnStaging(staging, package.Hash); }
                         catch (Exception cleanup) { Log("未清理本次暂存目录：" + cleanup.Message); }
                     }
-                    if (progress != null) progress.Dispose();
                     if (acquired) mutex.ReleaseMutex();
                 }
             }
         }
 
         private static bool ValidateCache(Package package, string directory, bool full,
-            PreparationWindow progress, out string failure)
+            LaunchProgress progress, out string failure)
         {
             failure = null;
             RejectReparseChain(directory, applicationRoot);
-            CheckTree(directory, package, true);
+            CheckTree(directory, package, true, progress);
             if (!full)
             {
                 string ready = Path.Combine(directory, ReadyName);
@@ -326,11 +334,11 @@ namespace MiStreaming.SingleFile
             }
             string manifest = Path.Combine(directory, "manifest.json");
             if (!File.Exists(manifest) || new FileInfo(manifest).Length != package.Entries["manifest.json"].Length
-                || HashFile(manifest) != package.ManifestHash)
+                || HashFile(manifest, progress) != package.ManifestHash)
             { failure = "安装清单损坏"; return false; }
-            long done = 0;
             foreach (FileRecord file in package.Files.Values)
             {
+                Pulse(progress);
                 string path = Contained(directory, file.path);
                 RejectReparseChain(path, directory);
                 if (!File.Exists(path) || new FileInfo(path).Length != file.size)
@@ -338,10 +346,8 @@ namespace MiStreaming.SingleFile
                 // Browser .pak/.dat/.bin resources are just as important as its
                 // executable. Reuse verifies every manifest hash, including
                 // same-size resource corruption, before any process is launched.
-                if (!HashFile(path).Equals(file.sha256, StringComparison.OrdinalIgnoreCase))
+                if (!HashFile(path, progress).Equals(file.sha256, StringComparison.OrdinalIgnoreCase))
                 { failure = "文件校验不一致：" + file.path; return false; }
-                done += file.size;
-                Progress(progress, "正在校验应用文件…", 65 + (int)(done * 30 / Math.Max(1, package.ExpandedBytes)));
             }
             if (!full && !RuntimeAclPresent(Contained(directory, "tools/webview2")))
             {
@@ -350,7 +356,7 @@ namespace MiStreaming.SingleFile
             return true;
         }
 
-        private static void CheckTree(string root, Package package, bool allowReady)
+        private static void CheckTree(string root, Package package, bool allowReady, LaunchProgress progress)
         {
             Stack<string> directories = new Stack<string>();
             directories.Push(root);
@@ -360,6 +366,7 @@ namespace MiStreaming.SingleFile
                 RejectReparseChain(directory, root);
                 foreach (string entry in Directory.GetFileSystemEntries(directory))
                 {
+                    Pulse(progress);
                     FileAttributes attrs = File.GetAttributes(entry);
                     if ((attrs & FileAttributes.ReparsePoint) != 0)
                         throw new IOException("缓存包含不安全的链接，请移走该版本缓存后重试：" + entry);
@@ -560,21 +567,38 @@ namespace MiStreaming.SingleFile
             return true;
         }
 
-        private static string HashFile(string path)
+        private static string HashFile(string path, LaunchProgress progress)
         {
-            using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)) return Hash(stream);
+            using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+                return Hash(stream, progress);
         }
 
-        private static string Hash(Stream stream)
+        internal static byte[] ComputeDigest(HashAlgorithm algorithm, Stream stream, byte[] buffer, Action pulse)
+        {
+            int count;
+            while ((count = stream.Read(buffer, 0, buffer.Length)) != 0)
+            {
+                algorithm.TransformBlock(buffer, 0, count, buffer, 0);
+                pulse();
+            }
+            algorithm.TransformFinalBlock(buffer, 0, 0);
+            pulse();
+            return algorithm.Hash;
+        }
+
+        private static string Hash(Stream stream, LaunchProgress progress)
         {
             using (SHA256 algorithm = new SHA256Cng())
             {
-                byte[] digest = algorithm.ComputeHash(stream);
+                // Same digest and same bytes as the existing headless path.
+                // Chunking allows the UI thread to handle Cancel during large file reads.
+                byte[] digest = progress == null ? algorithm.ComputeHash(stream)
+                    : ComputeDigest(algorithm, stream, progress.HashBuffer, progress.HashPulse);
                 return BitConverter.ToString(digest).Replace("-", "").ToLowerInvariant();
             }
         }
 
-        private static byte[] ReadSmall(Stream stream, int maximum)
+        private static byte[] ReadSmall(Stream stream, int maximum, LaunchProgress progress)
         {
             using (MemoryStream output = new MemoryStream())
             {
@@ -584,14 +608,117 @@ namespace MiStreaming.SingleFile
                 {
                     if (output.Length + count > maximum) throw new InvalidDataException("安装清单过大。");
                     output.Write(buffer, 0, count);
+                    Pulse(progress);
                 }
                 return output.ToArray();
             }
         }
 
-        private static void Progress(PreparationWindow window, string text, int percent)
+        private static void Phase(LaunchProgress progress, string key, string text, int percent = -1)
         {
-            if (window != null) window.UpdateProgress(text, percent);
+            if (progress != null) progress.Phase(key, text, percent);
+        }
+
+        private static void Pulse(LaunchProgress progress, int percent = -1)
+        {
+            if (progress != null) progress.Pulse(percent);
+        }
+
+        internal sealed class ProgressGate
+        {
+            private long nextMs = 500;
+            public bool Due(long elapsedMs, bool phaseChanged)
+            {
+                if (elapsedMs < 500 || (!phaseChanged && elapsedMs < nextMs)) return false;
+                nextMs = elapsedMs + 50;
+                return true;
+            }
+        }
+
+        private sealed class LaunchProgress
+        {
+            private readonly Stopwatch clock = Stopwatch.StartNew();
+            private readonly ProgressGate gate = new ProgressGate();
+            private readonly StringBuilder timings = new StringBuilder();
+            private PreparationWindow window;
+            private string phase, text;
+            private long phaseStart;
+            private int percent = -1;
+            private bool committing, shown;
+            public readonly byte[] HashBuffer = new byte[128 * 1024];
+            public readonly Action HashPulse;
+
+            public LaunchProgress() { HashPulse = delegate { Pulse(-1); }; }
+
+            public void Phase(string key, string label, int initialPercent)
+            {
+                Track(key);
+                text = label;
+                percent = initialPercent;
+                // If a dialog already exists, show the new phase immediately;
+                // never create a dialog just because a phase boundary was reached.
+                if (window != null) Update(true);
+            }
+
+            public void Pulse(int latestPercent)
+            {
+                if (latestPercent >= 0) percent = latestPercent;
+                Update(false);
+            }
+
+            public void BeginCommit()
+            {
+                // Honor already pending clicks, then disable cancellation while
+                // permissions, the marker, and the final rename are committed.
+                Phase("finalize", "正在完成应用准备…", -1);
+                committing = true;
+                if (window != null) window.CanCancel = false;
+            }
+
+            public void BeforeDesktop()
+            {
+                if (window != null && !committing)
+                    window.UpdateProgress(text, percent);
+                CloseWindow();
+                Track("desktop_process_start");
+            }
+
+            public void Report(string outcome)
+            {
+                Track(null);
+                CloseWindow();
+                Log("startup " + outcome + " total_ms=" + clock.ElapsedMilliseconds.ToString(CultureInfo.InvariantCulture)
+                    + " dialog=" + (shown ? "shown" : "not_shown") + timings);
+            }
+
+            private void Update(bool phaseChanged)
+            {
+                if (!gate.Due(clock.ElapsedMilliseconds, phaseChanged)) return;
+                if (window == null)
+                {
+                    Application.EnableVisualStyles();
+                    window = new PreparationWindow();
+                    shown = true;
+                }
+                window.UpdateProgress(text, percent);
+            }
+
+            private void Track(string next)
+            {
+                long now = clock.ElapsedMilliseconds;
+                if (phase != null)
+                    timings.Append(' ').Append(phase).Append("_ms=")
+                        .Append((now - phaseStart).ToString(CultureInfo.InvariantCulture));
+                phaseStart = now;
+                phase = next;
+            }
+
+            private void CloseWindow()
+            {
+                if (window == null) return;
+                window.Dispose();
+                window = null;
+            }
         }
 
         private static void Log(string message)
@@ -614,8 +741,9 @@ namespace MiStreaming.SingleFile
         {
             private readonly Label message = new Label();
             private readonly ProgressBar bar = new ProgressBar();
+            private readonly Button cancel;
             private bool cancelled;
-            private long lastUpdate;
+            public bool CanCancel { set { cancel.Enabled = value; } }
             public PreparationWindow()
             {
                 Text = "Mi Streaming";
@@ -625,23 +753,25 @@ namespace MiStreaming.SingleFile
                 MaximizeBox = false; MinimizeBox = false;
                 Font = SystemFonts.MessageBoxFont;
                 message.SetBounds(22, 20, 376, 25);
-                message.Text = "首次运行，正在准备应用文件…";
                 bar.SetBounds(22, 58, 376, 16);
-                Button cancel = new Button { Text = "取消", DialogResult = DialogResult.None };
+                cancel = new Button { Text = "取消", DialogResult = DialogResult.None };
                 cancel.SetBounds(316, 86, 82, 26);
                 cancel.Click += delegate { cancelled = true; };
-                FormClosing += delegate(object sender, FormClosingEventArgs e) { if (e.CloseReason == CloseReason.UserClosing) { cancelled = true; e.Cancel = true; } };
+                FormClosing += delegate(object sender, FormClosingEventArgs e) {
+                    if (e.CloseReason != CloseReason.UserClosing) return;
+                    if (cancel.Enabled) cancelled = true;
+                    e.Cancel = true;
+                };
                 Controls.Add(message); Controls.Add(bar); Controls.Add(cancel);
-                Show(); Application.DoEvents();
             }
             public void UpdateProgress(string text, int percent)
             {
                 if (cancelled) throw new OperationCanceledException();
-                long now = Stopwatch.GetTimestamp();
-                if (now - lastUpdate < Stopwatch.Frequency / 20 && percent < 100) return;
-                lastUpdate = now;
-                message.Text = text;
-                bar.Value = Math.Max(0, Math.Min(100, percent));
+                if (message.Text != text) message.Text = text;
+                ProgressBarStyle style = percent < 0 ? ProgressBarStyle.Marquee : ProgressBarStyle.Continuous;
+                if (bar.Style != style) bar.Style = style;
+                if (percent >= 0) bar.Value = Math.Min(100, percent);
+                if (!Visible) Show();
                 Application.DoEvents();
                 if (cancelled) throw new OperationCanceledException();
             }

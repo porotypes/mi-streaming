@@ -18,6 +18,7 @@ final class Wire {
         }
         boolean key() { return (flags & KEY) != 0; }
         boolean parity() { return (flags & PARITY) != 0; }
+        boolean oddParity() { return parity() && index == count + 1; }
     }
 
     static Packet parse(byte[] b, int length, long session) {
@@ -30,7 +31,8 @@ final class Wire {
                 pts < 0 || sizeLong == 0 || sizeLong > MAX_FRAME || count != (size + PAYLOAD - 1) / PAYLOAD ||
                 u16(b, 38) != 0 || length != HEADER + payload) return null;
         if ((flags & PARITY) != 0) {
-            if (kind != VIDEO || index != count || payload != PAYLOAD) return null;
+            boolean odd = count >= 2 && index == count + 1;
+            if (kind != VIDEO || (index != count && !odd) || payload != PAYLOAD) return null;
         } else {
             if (index >= count || payload != Math.min(PAYLOAD, size - index * PAYLOAD)) return null;
         }

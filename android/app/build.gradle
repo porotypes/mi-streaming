@@ -22,9 +22,11 @@ tasks.register('protocolTest', JavaExec) {
     mainClass = 'dev.mistream.tv.ProtocolTest'
 }
 tasks.register('compileProtocolTest', JavaCompile) {
-    source = files('src/main/java/dev/mistream/tv/Wire.java', 'src/main/java/dev/mistream/tv/VideoAssembler.java', 'src/main/java/dev/mistream/tv/VideoPacketStats.java', 'src/main/java/dev/mistream/tv/AudioJitter.java', 'src/main/java/dev/mistream/tv/Provisioning.java', 'src/test/java/dev/mistream/tv/ProtocolTest.java')
+    source = files('src/main/java/dev/mistream/tv/Wire.java', 'src/main/java/dev/mistream/tv/VideoAssembler.java', 'src/main/java/dev/mistream/tv/VideoPacketStats.java', 'src/main/java/dev/mistream/tv/AudioJitter.java', 'src/main/java/dev/mistream/tv/Provisioning.java', 'src/main/java/dev/mistream/tv/ConnectionHistory.java', 'src/test/java/dev/mistream/tv/ProtocolTest.java', 'src/test/java/dev/mistream/tv/ConnectionHistoryTest.java')
     classpath = files()
+    source 'src/main/java/dev/mistream/tv/StartupBanner.java'
     destinationDirectory = layout.buildDirectory.dir('protocol-test')
+    source 'src/main/java/dev/mistream/tv/VideoProgress.java', 'src/main/java/dev/mistream/tv/WifiLabWindow.java'
     options.encoding = 'UTF-8'
     sourceCompatibility = '17'
     targetCompatibility = '17'
@@ -39,9 +41,80 @@ tasks.register('audioPlayerTest', JavaExec) {
 }
 tasks.register('compileAudioPlayerTest', JavaCompile) {
     source = files('src/main/java/dev/mistream/tv/AudioPlayer.java',
+            'src/main/java/dev/mistream/tv/AudioJitter.java', 'src/main/java/dev/mistream/tv/Wire.java',
             fileTree('../audio-test/src') { include '**/*.java' })
     classpath = files()
     destinationDirectory = layout.buildDirectory.dir('audio-player-test')
+    options.encoding = 'UTF-8'
+    sourceCompatibility = '17'
+    targetCompatibility = '17'
+}
+
+// Loopback checks for absolute Start reply timing and partial control lines.
+tasks.register('controlReplyTest', JavaExec) {
+    dependsOn 'compileControlReplyTest'
+    classpath = files(layout.buildDirectory.dir('control-reply-test'))
+    mainClass = 'dev.mistream.tv.ControlLinesCheck'
+}
+tasks.register('compileControlReplyTest', JavaCompile) {
+    source = files('src/main/java/dev/mistream/tv/ControlLines.java',
+            '../control-test/src/dev/mistream/tv/ControlLinesCheck.java')
+    classpath = files()
+    destinationDirectory = layout.buildDirectory.dir('control-reply-test')
+    options.encoding = 'UTF-8'
+    sourceCompatibility = '17'
+    targetCompatibility = '17'
+}
+
+// Host-side verification of the diagnostic counters; no Android runtime needed.
+tasks.register('decoderCountersTest', JavaExec) {
+    dependsOn 'compileDecoderCountersTest'
+    classpath = files(layout.buildDirectory.dir('decoder-counters-test'))
+    mainClass = 'dev.mistream.tv.DecoderCountersTest'
+}
+tasks.register('compileDecoderCountersTest', JavaCompile) {
+    source = files('src/main/java/dev/mistream/tv/DecoderCounters.java',
+            'src/test/java/dev/mistream/tv/DecoderCountersTest.java')
+    classpath = files()
+    destinationDirectory = layout.buildDirectory.dir('decoder-counters-test')
+    options.encoding = 'UTF-8'
+    sourceCompatibility = '17'
+    targetCompatibility = '17'
+}
+
+// Standalone MediaCodec test double, outside all APK source sets.
+tasks.register('decoderRecoveryTest', JavaExec) {
+    dependsOn 'compileDecoderRecoveryTest'
+    classpath = files(layout.buildDirectory.dir('decoder-recovery-test'))
+    mainClass = 'dev.mistream.tv.DecoderRecoveryCheck'
+}
+tasks.register('compileDecoderRecoveryTest', JavaCompile) {
+    source = files('src/main/java/dev/mistream/tv/VideoDecoder.java',
+            'src/main/java/dev/mistream/tv/DecoderCounters.java',
+            'src/main/java/dev/mistream/tv/VideoAssembler.java',
+            'src/main/java/dev/mistream/tv/VideoProgress.java',
+            'src/main/java/dev/mistream/tv/Wire.java',
+            fileTree('../decoder-test/src') { include '**/*.java' })
+    classpath = files()
+    destinationDirectory = layout.buildDirectory.dir('decoder-recovery-test')
+    options.encoding = 'UTF-8'
+    sourceCompatibility = '17'
+    targetCompatibility = '17'
+}
+
+// Receiver completion cadence is verified without Wi-Fi hardware or an emulator.
+tasks.register('wifiLabTest', JavaExec) {
+    dependsOn 'compileWifiLabTest'
+    classpath = files(layout.buildDirectory.dir('wifi-lab-test'))
+    mainClass = 'dev.mistream.tv.WifiLabWindowTest'
+}
+tasks.register('compileWifiLabTest', JavaCompile) {
+    source = files('src/main/java/dev/mistream/tv/Wire.java',
+            'src/main/java/dev/mistream/tv/VideoPacketStats.java',
+            'src/main/java/dev/mistream/tv/WifiLabWindow.java',
+            'src/test/java/dev/mistream/tv/WifiLabWindowTest.java')
+    classpath = files()
+    destinationDirectory = layout.buildDirectory.dir('wifi-lab-test')
     options.encoding = 'UTF-8'
     sourceCompatibility = '17'
     targetCompatibility = '17'

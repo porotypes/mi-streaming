@@ -137,8 +137,17 @@ h1 { font-size: 27px; font-weight: 650; letter-spacing: -.6px; line-height: 1.3;
 .session-title { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
 .session-title h2 { font-size: 22px; font-weight: 600; overflow-wrap: anywhere; }
 .device-address { display: block; margin-top: 8px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+.capture-display { display: grid; grid-template-columns: 18px minmax(0, 1fr); gap: 10px; padding: 14px 20px; }
+.capture-display > svg { color: var(--muted-foreground); }
+.capture-display h3 { font-size: 13px; font-weight: 600; }
+.capture-display p { color: var(--muted-foreground); font-size: 12px; line-height: 1.6; margin-top: 2px; }
+.capture-display .display-device { overflow-wrap: anywhere; }
 .session-actions { flex-shrink: 0; }
 .session-actions>button { min-width: 135px; height: 42px; }
+.readiness-card { margin-top: 18px; gap: 12px; box-shadow: none; }
+.readiness-list { display: grid; gap: 9px; }
+.readiness-list>li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px; color: var(--muted-foreground); }
+.readiness-list>li>span { flex: 1 1 240px; }
 .section-heading { display: flex; align-items: center; justify-content: space-between; margin: 24px 0 14px; }
 .metric-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
 .metric { padding-block: 20px; box-shadow: none; }
@@ -213,3 +222,7 @@ h1 { font-size: 27px; font-weight: 650; letter-spacing: -.6px; line-height: 1.3;
 @media (max-width: 1000px) { .stats-settings { gap: 20px; } }
 @media (max-width: 800px) { .stats-settings { grid-template-columns: 1fr; } .tv-preview { max-width: 360px; width: 100%; } }
 @media (max-width: 520px) { .app-shell { display: flex; flex-direction: column; } .sidebar { flex: 0 0 60px; } .workspace { flex: 1; } .titlebar-caption, .titlebar-status { display: none; } .titlebar-drag { padding-left: 16px; } .titlebar-name { font-size: 13px; } .window-button { width: 36px; } }
+
+.pc-address-suggestion { display: grid; gap: 7px; }
+.pc-address-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.pc-address-suggestion .field-hint { color: var(--muted-foreground); font-size: 12px; line-height: 1.5; }

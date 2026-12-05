@@ -33,7 +33,17 @@ try {
         if (-not $env:ANDROID_HOME) { $env:ANDROID_HOME=Join-Path $env:LOCALAPPDATA 'Android/Sdk' }
         Push-Location android
         try {
-            & ./gradlew.bat --no-daemon :app:protocolTest :app:audioPlayerTest :app:assembleDebug :app:lintDebug
+            $tvChecks = @(
+                ':app:protocolTest'
+                ':app:audioPlayerTest'
+                ':app:controlReplyTest'
+                ':app:decoderCountersTest'
+                ':app:decoderRecoveryTest'
+                ':app:wifiLabTest'
+                ':app:assembleDebug'
+                ':app:lintDebug'
+            )
+            & ./gradlew.bat --no-daemon @tvChecks
             if ($LASTEXITCODE -ne 0) { throw 'Android build/checks failed' }
         } finally { Pop-Location }
         Copy-Item -LiteralPath android/app/build/outputs/apk/debug/app-debug.apk -Destination artifacts/mi-stream-tv-debug.apk
