@@ -1,0 +1,82 @@
+name: NVENC Windows probe
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Fetch and check SDK headers
+        shell: pwsh
+        run: |
+          $sdk = Join-Path $env:RUNNER_TEMP 'probe-sdk'
+          New-Item -ItemType Directory $sdk | Out-Null
+          $base = 'https://developer.download.nvidia.com/compute/cuda/redist'
+          Invoke-WebRequest "$base/cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.9.79-archive.zip" -OutFile "$sdk/cuda.zip"
+          Invoke-WebRequest 'https://raw.githubusercontent.com/FFmpeg/nv-codec-headers/n13.0.19.0/include/ffnvcodec/nvEncodeAPI.h' -OutFile "$sdk/nvEncodeAPI.h"
+          if ((Get-FileHash "$sdk/cuda.zip").Hash -ne '179e9c43b0735ffe67207b3da556eb5a0c50f3047961882b7657d3b822d34ef8') { throw 'Unexpected CUDA archive' }
+          if ((Get-FileHash "$sdk/nvEncodeAPI.h").Hash -ne '4fe4094541ef0f8a13249d97a8692dc5f835a6e9dd42eeadb3e2f7321d54dc7e') { throw 'Unexpected NVENC header' }
+          Expand-Archive "$sdk/cuda.zip" "$sdk/cuda"
+          $cuda = "$sdk/cuda/cuda_cudart-windows-x86_64-12.9.79-archive/include"
+          if (!(Test-Path "$cuda/cuda.h")) { throw 'CUDA driver header is missing' }
+          "PROBE_SDK=$sdk" >> $env:GITHUB_ENV
+          "PROBE_CUDA=$cuda" >> $env:GITHUB_ENV
+      - name: Compile x64 with a static C++ runtime
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'No Visual Studio C++ toolchain' }
+          $out = Join-Path $env:RUNNER_TEMP 'nvenc-kit'
+          New-Item -ItemType Directory $out | Out-Null
+          $source = Join-Path $env:GITHUB_WORKSPACE 'scripts/stream-simulation/nvenc-switch'
+          $compile = Join-Path $env:RUNNER_TEMP 'nvenc-build.cmd'
+          @(
+            "@call `"$vs\Common7\Tools\VsDevCmd.bat`" -host_arch=x64 -arch=x64"
+            '@if errorlevel 1 exit /b 1'
+            "@cl /nologo /std:c++17 /O2 /EHsc /MT /W4 /D_WIN32_WINNT=0x0A00 /I`"$env:PROBE_SDK`" /I`"$env:PROBE_CUDA`" `"$source\probe.cpp`" /Fe:`"$out\nvenc-switch.exe`""
+            '@if errorlevel 1 exit /b 1'
+            "@dumpbin /dependents `"$out\nvenc-switch.exe`""
+          ) | Set-Content -LiteralPath $compile -Encoding ascii
+          $imports = & $compile 2>&1
+          $imports | Write-Output
+          if ($LASTEXITCODE -ne 0) { throw 'Windows compile failed' }
+          if (($imports -join "`n") -match '(?i)(vcruntime|msvcp|nvcuda|nvencodeapi|cudart)[\w.-]*\.dll') { throw 'Unexpected runtime dependency' }
+          Copy-Item "$source/run-test.cmd", "$source/README.md" $out
+          Copy-Item LICENSE $out
+          @("source_commit=$env:GITHUB_SHA", "build=MSVC x64 static CRT",
+            "exe_sha256=$((Get-FileHash "$out/nvenc-switch.exe").Hash)") | Set-Content "$out/build.txt" -Encoding ascii
+          "PROBE_OUT=$out" >> $env:GITHUB_ENV
+      - name: Verify fixture and clean no-GPU exit
+        shell: pwsh
+        run: |
+          $probe = "$env:PROBE_OUT/nvenc-switch.exe"
+          $fixture = Join-Path $env:RUNNER_TEMP '验证夹具.nv12'
+          try {
+            & $probe --make-fixture $fixture
+            if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $fixture).Length -ne 1327104000) { throw 'Fixture generation failed' }
+            if ((Get-FileHash -LiteralPath $fixture).Hash -ne '10b50fb469646289b6d5fb02ad2cd85e7e9eb7cc0acd2c005b90b3389aa5c9ed') { throw 'Fixture differs from Linux reference' }
+          } finally {
+            Remove-Item -LiteralPath $fixture -ErrorAction SilentlyContinue
+          }
+          $PSNativeCommandUseErrorActionPreference = $false
+          $check = & $probe --check-driver 2>&1
+          $check | Write-Output
+          if ($LASTEXITCODE -ne 1 -or ($check -join "`n") -notmatch 'Missing NVIDIA driver library|CUDA init status|CUDA device status') { throw 'Unexpected no-GPU diagnostic' }
+          $launch = & "$env:PROBE_OUT/run-test.cmd" --no-pause 2>&1
+          $launch | Write-Output
+          if ($LASTEXITCODE -ne 1 -or ($launch -join "`n") -notmatch 'No completed result ZIP') { throw 'Launcher failed to stop cleanly without GPU' }
+          if (Get-ChildItem -LiteralPath $env:PROBE_OUT -Filter 'nvenc-result-*.zip') { throw 'Launcher produced a ZIP without testing' }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mi-streaming-nvenc-win64-probe
+          path: ${{ env.PROBE_OUT }}
+          if-no-files-found: error
+          retention-days: 7

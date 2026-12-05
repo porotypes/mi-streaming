@@ -5,7 +5,8 @@ param(
     [string]$ApkPath,
     [switch]$Zip,
     [switch]$Force,
-    [switch]$DirectoryOnly
+    [switch]$DirectoryOnly,
+    [switch]$KeepSingleFileScratch
 )
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Split-Path $PSScriptRoot -Parent))
@@ -51,16 +52,11 @@ if (Test-Path -LiteralPath $destination) {
 $null = New-Item -ItemType Directory -Path $destination
 $null = New-Item -ItemType Directory -Path (Join-Path $destination 'tools')
 $null = New-Item -ItemType Directory -Path (Join-Path $destination 'artifacts')
-$null = New-Item -ItemType Directory -Path (Join-Path $destination 'docs')
 Copy-Item -LiteralPath $HostPath -Destination (Join-Path $destination 'mi-stream-host.exe')
 Copy-Item -LiteralPath $DesktopPath -Destination (Join-Path $destination 'mi-stream-desktop.exe')
 Copy-Item -LiteralPath $ApkPath -Destination (Join-Path $destination 'artifacts/mi-stream-tv-debug.apk')
-foreach ($name in @('lan-smoke.json', 'lan-fec-smoke.json', 'audio-smoke.json', 'package-smoke.json', 'desktop-smoke.json')) {
-    $source = Join-Path $artifacts $name
-    if (Test-Path -LiteralPath $source -PathType Leaf) {
-        Copy-Item -LiteralPath $source -Destination (Join-Path $destination "artifacts/$name")
-    }
-}
+# Smoke reports are local QA artifacts and may contain device addresses
+# or raw error text. Never include them in a distributable.
 Copy-Item -LiteralPath $ffmpeg -Destination (Join-Path $destination 'tools/ffmpeg') -Recurse
 Copy-Item -LiteralPath (Join-Path $root 'tools/adb') -Destination (Join-Path $destination 'tools/adb') -Recurse
 foreach ($name in @('ui-licenses', 'rust-licenses')) {
@@ -75,10 +71,7 @@ foreach ($name in @('LICENSE', 'THIRD_PARTY.md', 'README.md')) {
     $source = Join-Path $root $name
     if (Test-Path -LiteralPath $source -PathType Leaf) { Copy-Item -LiteralPath $source -Destination (Join-Path $destination $name) }
 }
-foreach ($name in @('validation.md', 'protocol.md', 'audio.md', 'desktop.md')) {
-    $source = Join-Path $root "docs/$name"
-    if (Test-Path -LiteralPath $source -PathType Leaf) { Copy-Item -LiteralPath $source -Destination (Join-Path $destination "docs/$name") }
-}
+& (Join-Path $PSScriptRoot 'copy-release-docs.ps1') -SourceRoot $root -DestinationRoot $destination
 @'
 @echo off
 cd /d "%~dp0"
@@ -102,9 +95,11 @@ AMD AMF and NVIDIA HEVC NVENC are supported. Run mi-stream-host.exe doctor
 in PowerShell to check capture/encoding on your actual GPU and driver.
 For RTX 4070 Ti troubleshooting: mi-stream-host.exe --encoder nvenc doctor
 The TV APK is signed with an Android debug key for local testing.
-No saved token, TV address, logs or capture files are included in this package.
+No saved token, TV address, logs, captures or local QA reports are included.
 Runtime configuration is generated locally on first use.
-See README.md, THIRD_PARTY.md, docs/desktop.md and docs/validation.md for details.
+If the TV stops connecting after an upgrade or move, see the read-only
+listener and Windows Firewall checks in docs/desktop.md.
+See README.md, THIRD_PARTY.md, docs/desktop.md and docs/protocol.md for details.
 '@ | Set-Content -LiteralPath (Join-Path $destination 'START-HERE.txt') -Encoding UTF8
 
 # Explicit allowlist above intentionally excludes .mi-streaming, token files,
@@ -125,5 +120,5 @@ if ($Zip) {
     Write-Host "ZIP ready: $zipPath"
 }
 if (-not $DirectoryOnly) {
-    & (Join-Path $PSScriptRoot 'package-single.ps1') -PackageRoot $destination
+    & (Join-Path $PSScriptRoot 'package-single.ps1') -PackageRoot $destination -KeepScratch:$KeepSingleFileScratch
 }

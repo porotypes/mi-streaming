@@ -19,19 +19,42 @@ public final class ProtocolTest {
         @Override public void gap() { gaps++; }
     }
     public static void main(String[] args) {
+        pictureProgress();
         crossLanguageHeader();
         fecEveryPosition();
+        burstParity();
         orderedDeadlineAndRecovery();
         immediateKeyRecovery();
         pacedKeyframes();
+        videoDeliveryTiming();
         sequenceWrap();
         boundAndMalformedMetadata();
         audioOrdering();
         hostileDatagrams();
         provisioningValidation();
         videoPacketLoss();
+        startupBannerWaitsForSubmission();
         System.out.println("Protocol tests passed (" + assertions + " assertions)");
+        ConnectionHistoryTest.run();
     }
+    private static void startupBannerWaitsForSubmission() {
+        StartupBanner banner = new StartupBanner();
+        banner.begin(1);
+        check(!banner.dismiss(1) && !banner.submitted(1), "cannot skip handshake");
+        check(banner.accepted(1) && !banner.dismiss(1), "handshake alone must not hide the banner");
+        check(!banner.accepted(1), "repeated acceptance does not alter startup state");
+        banner.reset();
+        check(!banner.submitted(1) && !banner.dismiss(1), "Back/background cancels old work");
+        banner.begin(2);
+        check(!banner.accepted(1) && banner.accepted(2), "old acceptance cannot affect retry");
+        check(!banner.submitted(1) && !banner.dismiss(2), "old frame cannot complete retry");
+        check(banner.submitted(2) && !banner.submitted(2), "first Surface submission is one-shot");
+        banner.reset();
+        banner.begin(3);
+        check(banner.accepted(3) && banner.submitted(3), "next session has its own startup state");
+        check(!banner.dismiss(2) && banner.dismiss(3), "only current grace period can hide banner");
+    }
+
     private static void crossLanguageHeader() {
         byte[] fixture = unhex("4d535431010100010123456789abcdef102030400000000101020304050607080000000300030000aabbcc");
         Wire.Packet packet = Wire.parse(fixture, fixture.length, SESSION);
@@ -69,6 +92,41 @@ public final class ProtocolTest {
         offer(assembler, ps.get(0), 2); offer(assembler, ps.get(3), 2);
         offer(assembler, packets(new byte[]{8}, 1, false, Wire.VIDEO).get(0), 3);
         check(sink.frames.size() == 3 && Arrays.equals(frame, sink.frames.get(2).bytes), "duplicate parity cannot corrupt blocked recovered frame");
+    }
+    private static void burstParity() {
+        byte[] frame = new byte[Wire.PAYLOAD * 3 + 7];
+        new Random(122).nextBytes(frame);
+        List<byte[]> ps = packets(frame, 0, true, Wire.VIDEO);
+        int count = ps.size() - 1;
+        byte[] odd = new byte[Wire.PAYLOAD];
+        for (int i = 1; i < count; i += 2) {
+            byte[] data = ps.get(i);
+            for (int n = Wire.HEADER; n < data.length; n++) odd[n - Wire.HEADER] ^= data[n];
+        }
+        byte[] parity = packet(odd, 0, Wire.VIDEO, Wire.KEY | Wire.PARITY, count + 1, count, frame.length);
+        check(Wire.parse(parity, parity.length, SESSION).oddParity(), "odd-only parity uses index count+1");
+        byte[] notKey = parity.clone();
+        notKey[7] = (byte) Wire.PARITY;
+        check(Wire.parse(notKey, notKey.length, SESSION).oddParity(),
+                "updated TV also accepts odd parity on protected P frames");
+        put16(notKey, 20, count + 2);
+        check(Wire.parse(notKey, notKey.length, SESSION) == null, "invalid parity index rejected");
+        ps.add(parity);
+        for (int[] omitted : new int[][]{{0, 1}, {2, 3}, {1, count}, {0, count + 1},
+                                         {0, 2}, {0, 1, count}, {0, 1, count + 1}}) {
+            VideoSink sink = new VideoSink();
+            VideoAssembler rx = new VideoAssembler(sink);
+            for (int i = ps.size() - 1; i >= 0; i--) {
+                final int index = i;
+                if (Arrays.stream(omitted).anyMatch(n -> n == index)) continue;
+                offer(rx, ps.get(i), 1);
+                offer(rx, ps.get(i), 2); // reordering and duplicate parity
+            }
+            boolean pass = omitted.length == 2 && omitted[1] != 2;
+            check(sink.frames.size() == (pass ? 1 : 0), "burst protection does not guess");
+            check(rx.recovered == (pass ? 1 : 0), "recovery counted per completed frame");
+            if (pass) check(Arrays.equals(frame, sink.frames.get(0).bytes), "burst repair is byte exact");
+        }
     }
     private static void orderedDeadlineAndRecovery() {
         VideoSink sink = new VideoSink(); VideoAssembler assembler = new VideoAssembler(sink);
@@ -150,6 +208,60 @@ public final class ProtocolTest {
         for (int n = 0; n < 27; n++) offer(hard, slow.get(n), n * 10_000_000L);
         check(hard.lost > 0 && capped.frames.isEmpty(), "progress cannot evade200ms hard cap");
     }
+    private static void videoDeliveryTiming() {
+        final long ms = 1_000_000L;
+        long[] clock = {0};
+        VideoSink sink = new VideoSink();
+        VideoAssembler assembler = new VideoAssembler(sink, () -> clock[0]);
+        byte[] key = new byte[3 * Wire.PAYLOAD];
+        new Random(123).nextBytes(key);
+        List<byte[]> parts = packets(key, Wire.MASK - 1, true, Wire.VIDEO);
+        // Progress within the 35 ms idle deadline despite 43 ms from first to last.
+        offer(assembler, parts.get(0), 0);
+        offer(assembler, parts.get(1), 20 * ms);
+        check(assembler.takeDeliveryTiming().samples == 0, "partial frame has no latency sample");
+        clock[0] = 44 * ms;
+        offer(assembler, parts.get(2), 43 * ms);
+        VideoAssembler.DeliveryTiming sample = assembler.takeDeliveryTiming();
+        check(sample.samples == 1 && sample.assemblySumNs == 44 * ms && sample.assemblyMaxNs == 44 * ms
+                && sample.orderMaxNs == 0, "timing includes actual completion, not only final packet arrival");
+        check(sink.frames.get(0).receivedNs == 43 * ms && Arrays.equals(key, sink.frames.get(0).bytes),
+                "legacy decoder timestamp and assembled bytes unchanged");
+
+        byte[] previous = new byte[Wire.PAYLOAD + 3], following = new byte[Wire.PAYLOAD + 7];
+        new Random(231).nextBytes(previous); new Random(232).nextBytes(following);
+        List<byte[]> a = packets(previous, Wire.MASK, false, Wire.VIDEO);
+        List<byte[]> b = packets(following, 0, false, Wire.VIDEO);
+        offer(assembler, a.get(0), 50 * ms);
+        offer(assembler, b.get(2), 51 * ms); // Parity is this frame's first useful fragment.
+        clock[0] = 56 * ms;
+        offer(assembler, b.get(0), 55 * ms); // FEC completed the following frame.
+        clock[0] = 65 * ms;
+        offer(assembler, b.get(0), 65 * ms); // Duplicate.
+        offer(assembler, b.get(1), 65 * ms); // Late original for the repaired fragment.
+        check(assembler.takeDeliveryTiming().samples == 0, "completed P frame still waits for predecessor");
+        clock[0] = 76 * ms;
+        offer(assembler, a.get(1), 75 * ms);
+        sample = assembler.takeDeliveryTiming();
+        check(sample.samples == 2 && sample.assemblySumNs == 31 * ms && sample.assemblyMaxNs == 26 * ms,
+                "FEC completion time never moves for repeats or late originals");
+        check(sample.orderSumNs == 20 * ms && sample.orderMaxNs == 20 * ms,
+                "complete frame delay behind missing predecessor is separate");
+        check(sink.frames.size() == 3 && sink.frames.get(1).id == Wire.MASK && sink.frames.get(2).id == 0
+                && Arrays.equals(previous, sink.frames.get(1).bytes)
+                && Arrays.equals(following, sink.frames.get(2).bytes), "same ordered delivery and bytes across wrap");
+        check(assembler.takeDeliveryTiming().samples == 0, "snapshot resets the diagnostic interval");
+
+        offer(assembler, packets(new byte[2 * Wire.PAYLOAD], 1, false, Wire.VIDEO).get(0), 80 * ms);
+        assembler.tick(115 * ms);
+        check(sink.gaps == 1 && assembler.takeDeliveryTiming().samples == 0,
+                "expired frame does not create a timing sample");
+        clock[0] = 117 * ms;
+        offer(assembler, packets(new byte[]{9}, 2, true, Wire.VIDEO).get(0), 117 * ms);
+        sample = assembler.takeDeliveryTiming();
+        check(sample.samples == 1 && sample.assemblySumNs == 0 && sample.orderSumNs == 0,
+                "a new zero-duration sample after recovery is valid, not missing");
+    }
     private static void boundAndMalformedMetadata() {
         VideoSink sink = new VideoSink(); VideoAssembler assembler = new VideoAssembler(sink);
         List<byte[]> ps = packets(new byte[2400], 0, true, Wire.VIDEO);
@@ -166,7 +278,7 @@ public final class ProtocolTest {
     }
     private static void audioOrdering() {
         List<Integer> output = new ArrayList<>(); List<Boolean> resets = new ArrayList<>();
-        AudioJitter jitter = new AudioJitter((bytes, reset) -> { output.add(bytes[0] & 255); resets.add(reset); });
+        AudioJitter jitter = new AudioJitter((bytes, continuity, waited) -> { output.add(bytes[0] & 255); resets.add(continuity == AudioJitter.Continuity.RESET); });
         audio(jitter, 0, 0); audio(jitter, 2, 1); audio(jitter, 1, 2);
         check(output.equals(Arrays.asList(0, 1, 2)), "audio reorder before deadline");
         audio(jitter, 4, 3_000_000); jitter.tick(13_000_000);
@@ -299,4 +411,37 @@ public final class ProtocolTest {
         return bytes;
     }
     private static void check(boolean condition, String message) { assertions++; if (!condition) throw new AssertionError(message); }
+    private static void pictureProgress() {
+        long first = -1_000_000_000L;  // nanoTime is allowed to be negative.
+        long threshold = VideoProgress.STALL_NS;
+        long cutoff = first + threshold;
+        VideoProgress video = new VideoProgress();
+        check(video.stall(cutoff, VideoProgress.NEVER) == VideoProgress.Stall.NONE, "startup cannot stall");
+        video.packet(first);
+        video.assembled(first);
+        check(video.stall(cutoff - 1, first) == VideoProgress.Stall.NONE, "short gap does not warn");
+        check(video.stall(cutoff, first) == VideoProgress.Stall.NO_VIDEO, "no recent valid video at threshold");
+
+        video.packet(cutoff);
+        check(video.stall(cutoff, first) == VideoProgress.Stall.NO_ASSEMBLED_FRAME, "incomplete video does not recover a stall");
+        video.assembled(cutoff);
+        check(video.stall(cutoff, first) == VideoProgress.Stall.NO_SURFACE_SUBMISSION, "assembled frames without release");
+        check(video.stall(cutoff, cutoff) == VideoProgress.Stall.NONE, "next successful release immediately clears state");
+        check(video.stall(cutoff, cutoff + 1) == VideoProgress.Stall.NONE, "racing newer timestamp is recent");
+        check(video.stall(cutoff, VideoProgress.NEVER) == VideoProgress.Stall.NONE, "canceled session cannot show old warning");
+        check(new VideoProgress().stall(cutoff + threshold, VideoProgress.NEVER) == VideoProgress.Stall.NONE, "new session is not stalled");
+
+        long last = cutoff;
+        for (int tick = 1; tick <= 30; tick++) {
+            long now = cutoff + tick * 200_000_000L;
+            check(video.stall(now, last) == VideoProgress.Stall.NONE, "steady 5 fps is slow, not frozen");
+            last = now;
+        }
+        for (int tick = 1; tick <= 12; tick++) {
+            long now = cutoff + tick * 250_000_000L;
+            check(video.stall(now, now - 250_000_000L) == VideoProgress.Stall.NONE, "250 ms refresh cadence stays quiet");
+        }
+        long beforeWrap = Long.MAX_VALUE - 100;
+        check(video.stall(beforeWrap + 200, beforeWrap) == VideoProgress.Stall.NONE, "monotonic wrap still measures short duration");
+    }
 }

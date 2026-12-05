@@ -1,0 +1,5 @@
+<resources>
+    <string name="stall_no_video">画面暂未更新：没有收到新的视频数据</string>
+    <string name="stall_no_frame">画面暂未更新：收到视频数据，但未组出可解码画面</string>
+    <string name="stall_no_submission">画面暂未更新：已组帧，电视暂未提交画面</string>
+</resources>

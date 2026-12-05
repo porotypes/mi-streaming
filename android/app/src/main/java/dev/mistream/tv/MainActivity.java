@@ -39,28 +39,40 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private SurfaceView surface;
     private LinearLayout setup;
     private ScrollView setupLayer;
-    private TextView error, status, stats;
+    private TextView error, status, stats, pictureWarning;
     private EditText host, port, token;
-    private Spinner resolution, bitrate, statsCorner;
-    private CheckBox audio, statsEnabled;
-    private Button connect;
+    private Spinner resolution, bitrate, statsCorner, wifiExperiment;
+    private WifiLab wifiLab;
+    private CheckBox audio, statsEnabled, testOmitDecoderLowLatency;
+    private Button connect, restoreProfile;
     private SharedPreferences preferences;
+    private ConnectionHistory history;
     private StreamSession session;
     private int connectionGeneration;
     private int closingSessions;
     private int provisioningGeneration;
     private boolean showStats;
     private boolean foreground, pendingAutoStart;
+    private VideoProgress.Stall shownStall = VideoProgress.Stall.NONE;
+    private final Runnable pictureTick = new Runnable() {
+        @Override public void run() {
+            StreamSession active = session;
+            if (active == null) return;
+            showPictureStall(active.pictureStall());
+            handler.postDelayed(this, 500);
+        }
+    };
     private final Runnable statsTick = new Runnable() {
         @Override public void run() {
             if (session != null) {
                 String value = session.stats();
-                if (showStats) stats.setText(value);
+                if (showStats) stats.setText(wifiLab == null ? value : value + "\n" + wifiLab.label());
                 handler.postDelayed(this, 1000);
             }
         }
     };
-    private final Runnable hideStatus = () -> { if (session != null) status.setVisibility(View.GONE); };
+    private final StartupBanner startupBanner = new StartupBanner();
+    private Runnable hideStatus;
 
     @Override public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -126,10 +138,25 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         statsEnabled.setOnCheckedChangeListener((button, checked) -> statsCorner.setEnabled(checked));
         overlayOptions.addView(statsCorner, new LinearLayout.LayoutParams(dp(130), dp(40)));
         form.addView(overlayOptions, new LinearLayout.LayoutParams(-1, -2));
+        testOmitDecoderLowLatency = new CheckBox(this);
+        testOmitDecoderLowLatency.setText("下次手动连接：测试 HEVC 兼容模式");
+        testOmitDecoderLowLatency.setTextColor(MUTED); testOmitDecoderLowLatency.setTextSize(13);
+        testOmitDecoderLowLatency.setButtonTintList(ColorStateList.valueOf(ACCENT));
+        form.addView(testOmitDecoderLowLatency, new LinearLayout.LayoutParams(-1, dp(36)));
+        wifiExperiment = spinner(new String[]{"Wi-Fi 实验：关闭（默认）", "下次手动连接：Wi-Fi 对照组",
+                "下次手动连接：请求 Wi-Fi 低延迟"});
+        form.addView(wifiExperiment, new LinearLayout.LayoutParams(-1, dp(38)));
+
+        history = new ConnectionHistory(readWorkingProfile(), this::persistSettings);
+        restoreProfile = new Button(this);
+        restoreProfile.setText("恢复上次成功配置");
+        restoreProfile.setVisibility(history.working() == null ? View.GONE : View.VISIBLE);
+        restoreProfile.setOnClickListener(v -> restoreWorkingProfile());
+        form.addView(restoreProfile, new LinearLayout.LayoutParams(-1, dp(40)));
         connect = new Button(this); connect.setText("开始串流  →"); connect.setTextSize(16); connect.setAllCaps(false);
         connect.setTypeface(null, Typeface.BOLD); connect.setBackground(buttonBackground());
         connect.setTextColor(new ColorStateList(new int[][]{new int[]{android.R.attr.state_focused}, new int[]{}}, new int[]{BACKGROUND, TEXT}));
-        form.addView(connect, margins(-1, dp(45), 0, 5, 0, 0)); connect.setOnClickListener(v -> connect());
+        form.addView(connect, margins(-1, dp(45), 0, 5, 0, 0)); connect.setOnClickListener(v -> connect(true));
 
         LinearLayout info = new LinearLayout(this); info.setOrientation(LinearLayout.VERTICAL); info.setPadding(dp(22), dp(20), dp(22), dp(20));
         info.setBackground(shape(PANEL, 0, 0));
@@ -147,9 +174,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         stats = overlay("", 13); stats.setVisibility(View.GONE);
         FrameLayout.LayoutParams statsParams = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.START);
         statsParams.setMargins(dp(24), 0, dp(24), dp(24)); root.addView(stats, statsParams);
+        pictureWarning = overlay("", 15);
+        pictureWarning.setVisibility(View.GONE);
+        FrameLayout.LayoutParams warningParams = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        warningParams.setMargins(dp(24), 0, dp(24), dp(24)); root.addView(pictureWarning, warningParams);
         setContentView(root);
         if (host.getText().length() > 0 && token.getText().length() > 0) connect.requestFocus(); else host.requestFocus();
-        applyProvisioning(getIntent());
+        if (savedInstanceState == null) applyProvisioning(getIntent());
     }
 
     @Override protected void onNewIntent(Intent intent) {
@@ -174,7 +205,6 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             host.setText(provision.host); port.setText(String.format(java.util.Locale.ROOT, "%d", provision.port)); token.setText(provision.token);
             resolution.setSelection(provision.width == 2560 ? 0 : 1); bitrate.setSelection(provision.bitrateIndex); audio.setChecked(provision.audio);
             statsEnabled.setChecked(provision.statsVisible); statsCorner.setSelection(Provisioning.cornerIndex(provision.statsCorner));
-            persistSettings(provision.host, provision.port, provision.token);
             error.setText("已接收电脑配置，可开始串流"); error.setTextColor(MUTED); connect.requestFocus();
             pendingAutoStart = provision.autostart;
             maybeAutoStart();
@@ -188,16 +218,51 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         if (!pendingAutoStart || !foreground || session != null || closingSessions != 0 || !surface.getHolder().getSurface().isValid()) return;
         pendingAutoStart = false;
         int requestedGeneration = provisioningGeneration;
-        handler.post(() -> { if (requestedGeneration == provisioningGeneration && foreground && !isFinishing()) connect(); });
+        handler.post(() -> { if (requestedGeneration == provisioningGeneration && foreground && !isFinishing()) connect(false); });
     }
 
-    private void persistSettings(String address, int controlPort, String secret) {
-        preferences.edit().putString("host", address).putString("port", Integer.toString(controlPort)).putString("token", secret)
-                .putInt("resolution", resolution.getSelectedItemPosition()).putInt("bitrate", bitrate.getSelectedItemPosition()).putBoolean("audio", audio.isChecked())
-                .putBoolean("statsVisible", statsEnabled.isChecked()).putString("statsCorner", Provisioning.STATS_CORNERS[statsCorner.getSelectedItemPosition()]).apply();
+    private ConnectionHistory.Profile readWorkingProfile() {
+        // Legacy preferences still prefill the form, but may belong to a failed attempt.
+        if (!preferences.getBoolean("verifiedProfile", false)) return null;
+        try {
+            int savedPort = Integer.parseInt(preferences.getString("port", "47990"));
+            String address = preferences.getString("host", ""), secret = preferences.getString("token", "");
+            if (savedPort < 1 || savedPort > 65535 || address.isEmpty() || secret.isEmpty()) return null;
+            int savedResolution = preferences.getInt("resolution", 0) == 1 ? 1 : 0;
+            int savedBitrate = Math.max(0, Math.min(3, preferences.getInt("bitrate", 0)));
+            int savedCorner = Math.max(0, Provisioning.cornerIndex(preferences.getString("statsCorner", "top-left")));
+            return new ConnectionHistory.Profile(address, savedPort, secret, savedResolution, savedBitrate,
+                    preferences.getBoolean("audio", true), preferences.getBoolean("statsVisible", true),
+                    Provisioning.STATS_CORNERS[savedCorner]);
+        } catch (NumberFormatException invalid) { return null; }
     }
 
-    private void connect() {
+    private ConnectionHistory.Profile currentProfile(String address, int controlPort, String secret) {
+        return new ConnectionHistory.Profile(address, controlPort, secret, resolution.getSelectedItemPosition(),
+                bitrate.getSelectedItemPosition(), audio.isChecked(), statsEnabled.isChecked(),
+                Provisioning.STATS_CORNERS[statsCorner.getSelectedItemPosition()]);
+    }
+
+    private void persistSettings(ConnectionHistory.Profile profile) {
+        preferences.edit().putString("host", profile.address).putString("port", Integer.toString(profile.port))
+                .putString("token", profile.secret).putInt("resolution", profile.resolution).putInt("bitrate", profile.bitrateIndex)
+                .putBoolean("audio", profile.audio).putBoolean("statsVisible", profile.statsVisible)
+                .putString("statsCorner", profile.statsCorner).putBoolean("verifiedProfile", true).apply();
+    }
+
+    private void restoreWorkingProfile() {
+        ConnectionHistory.Profile profile = history.working();
+        if (profile == null || session != null) return;
+        // Restore only: this unambiguously never starts PC capture.
+        pendingAutoStart = false;
+        provisioningGeneration++;
+        host.setText(profile.address); port.setText(Integer.toString(profile.port)); token.setText(profile.secret);
+        resolution.setSelection(profile.resolution); bitrate.setSelection(profile.bitrateIndex); audio.setChecked(profile.audio);
+        statsEnabled.setChecked(profile.statsVisible); statsCorner.setSelection(Provisioning.cornerIndex(profile.statsCorner));
+        error.setText("已恢复上次成功配置，按开始串流连接"); error.setTextColor(MUTED); connect.requestFocus();
+    }
+
+    private void connect(boolean manual) {
         if (session != null) return;
         if (closingSessions != 0) { showError("正在停止上一会话，请稍后重试"); return; }
         String address = host.getText().toString().trim(), secret = token.getText().toString().trim();
@@ -208,24 +273,52 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             showError("请填写电脑 IP / 主机名、有效端口和配对口令"); return;
         }
         if (!surface.getHolder().getSurface().isValid()) { showError("显示表面尚未准备好，请重试"); return; }
-        persistSettings(address, controlPort, secret);
-        int width = resolution.getSelectedItemPosition() == 0 ? 2560 : 1920;
-        int height = resolution.getSelectedItemPosition() == 0 ? 1440 : 1080;
+        ConnectionHistory.Profile attempt = currentProfile(address, controlPort, secret);
+        int width = attempt.resolution == 0 ? 2560 : 1920;
+        int height = attempt.resolution == 0 ? 1440 : 1080;
         int[] rates = {30, 20, 40, 50};
-        StreamSession.Config config = new StreamSession.Config(address, controlPort, secret, width, height, rates[bitrate.getSelectedItemPosition()], audio.isChecked());
+        boolean omitDecoderLowLatency = manual && testOmitDecoderLowLatency.isChecked();
+        int wifiArm = manual ? wifiExperiment.getSelectedItemPosition() : WifiLab.OFF;
+        if (manual) {
+            testOmitDecoderLowLatency.setChecked(false);
+            wifiExperiment.setSelection(WifiLab.OFF);
+        }
+        StreamSession.Config config = new StreamSession.Config(address, controlPort, secret, width, height,
+                rates[attempt.bitrateIndex], attempt.audio, omitDecoderLowLatency);
         InputMethodManager keyboard = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
         keyboard.hideSoftInputFromWindow(host.getWindowToken(), 0);
         final int generation = ++connectionGeneration;
+        history.connecting(attempt);
         session = new StreamSession(config, surface.getHolder().getSurface(), new StreamSession.Listener() {
+            @Override public void preparingHost() {
+                runOnUiThread(() -> {
+                    if (generation != connectionGeneration || session == null) return;
+                    status.setText(R.string.preparing_host_status);
+                });
+            }
             @Override public void connected(String description) {
                 runOnUiThread(() -> {
                     if (generation != connectionGeneration || session == null) return;
-                    status.setText(getString(R.string.connected_status, description));
-                    handler.postDelayed(hideStatus, 4000);
+                    if (foreground && wifiArm > WifiLab.OFF)
+                        wifiLab = new WifiLab(MainActivity.this, handler, session, wifiArm);
+                    if (history.accepted(attempt)) restoreProfile.setVisibility(View.VISIBLE);
+                    if (startupBanner.accepted(generation))
+                        status.setText(getString(R.string.waiting_for_picture_status, description));
+                });
+            }
+            @Override public void firstFrameSubmitted() {
+                runOnUiThread(() -> {
+                    if (!startupBanner.submitted(generation)) return;
+                    status.setText(R.string.picture_submitted_status);
+                    hideStatus = () -> {
+                        if (startupBanner.dismiss(generation)) status.setVisibility(View.GONE);
+                    };
+                    handler.postDelayed(hideStatus, 1500);
                 });
             }
             @Override public void closed(String reason) {
                 runOnUiThread(() -> {
+                    history.abandoned(attempt);
                     if (generation != connectionGeneration) {
                         closingSessions = Math.max(0, closingSessions - 1); maybeAutoStart(); return;
                     }
@@ -233,28 +326,55 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 });
             }
         });
+        startupBanner.begin(generation);
         setupLayer.setVisibility(View.GONE); surface.requestFocus();
         status.setText("正在连接电脑并初始化 HEVC 硬解…\n返回键可取消"); status.setVisibility(View.VISIBLE);
-        showStats = statsEnabled.isChecked();
+        showStats = attempt.statsVisible;
         positionStats(); stats.setText("正在测量串流信息…"); stats.setVisibility(showStats ? View.VISIBLE : View.GONE);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         preferLowLatencyDisplay(true);
         handler.removeCallbacks(statsTick); handler.postDelayed(statsTick, 1000);
+        handler.removeCallbacks(pictureTick); handler.postDelayed(pictureTick, 500);
         session.start();
     }
 
     private void disconnect(String message) {
         StreamSession active = session;
         if (active == null) return;
+        history.canceled();
         connectionGeneration++; session = null; closingSessions++; active.close(); restoreSetup(message);
     }
     private void restoreSetup(String message) {
-        handler.removeCallbacks(statsTick); handler.removeCallbacks(hideStatus);
+        endWifiLab("session_closed");
+        startupBanner.reset();
+        if (hideStatus != null) {
+            handler.removeCallbacks(hideStatus);
+            hideStatus = null;
+        }
+        handler.removeCallbacks(statsTick);
         setupLayer.setVisibility(View.VISIBLE); status.setVisibility(View.GONE); stats.setVisibility(View.GONE);
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         preferLowLatencyDisplay(false);
+        handler.removeCallbacks(pictureTick); showPictureStall(VideoProgress.Stall.NONE);
         showError(message); connect.requestFocus();
     }
+    private void showPictureStall(VideoProgress.Stall stall) {
+        if (shownStall == stall) return;
+        shownStall = stall;
+        if (stall == VideoProgress.Stall.NONE) {
+            pictureWarning.setVisibility(View.GONE);
+            return;
+        }
+        int text = switch (stall) {
+            case NO_VIDEO -> R.string.stall_no_video;
+            case NO_ASSEMBLED_FRAME -> R.string.stall_no_frame;
+            case NO_SURFACE_SUBMISSION -> R.string.stall_no_submission;
+            case NONE -> throw new AssertionError();
+        };
+        pictureWarning.setText(text);
+        pictureWarning.setVisibility(View.VISIBLE);
+    }
+
     private void showError(String message) { error.setText(message); error.setTextColor(Color.rgb(244, 182, 133)); }
 
     private void preferLowLatencyDisplay(boolean streaming) {
@@ -274,7 +394,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         int gravity = (corner < 2 ? Gravity.TOP : Gravity.BOTTOM) | (corner % 2 == 0 ? Gravity.LEFT : Gravity.RIGHT);
         FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(-2, -2, gravity);
         params.setMargins(dp(24), dp(24), dp(24), dp(24)); stats.setLayoutParams(params);
-        // Keep the short-lived connection banner away from an enabled upper-left overlay.
+        // Keep the startup banner away from an enabled upper-left overlay.
         FrameLayout.LayoutParams statusParams = (FrameLayout.LayoutParams) status.getLayoutParams();
         statusParams.gravity = Gravity.TOP | (showStats && corner == 0 ? Gravity.RIGHT : Gravity.LEFT);
         status.setLayoutParams(statusParams);
@@ -293,7 +413,14 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
     @Override public void onBackPressed() { if (session != null) disconnect("已断开连接"); else super.onBackPressed(); }
     @Override protected void onResume() { super.onResume(); foreground = true; maybeAutoStart(); }
-    @Override protected void onPause() { foreground = false; super.onPause(); }
+    private void endWifiLab(String reason) {
+        if (wifiLab != null) { wifiLab.finish(reason); wifiLab = null; }
+    }
+    @Override protected void onPause() {
+        foreground = false;
+        endWifiLab("activity_paused");
+        super.onPause();
+    }
     @Override protected void onStop() { pendingAutoStart = false; provisioningGeneration++; disconnect("应用进入后台，已停止串流"); super.onStop(); }
     @Override protected void onDestroy() { disconnect("已停止串流"); handler.removeCallbacksAndMessages(null); super.onDestroy(); }
     @Override public void surfaceCreated(SurfaceHolder holder) { maybeAutoStart(); }

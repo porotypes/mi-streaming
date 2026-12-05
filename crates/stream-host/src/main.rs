@@ -1,9 +1,15 @@
 mod audio;
+mod audio_send;
+mod capture_error;
 mod config;
 mod display;
 mod encoder;
+mod media_socket;
+mod power;
+mod session_slot;
 #[path = "../../common/state_dir.rs"]
 mod state_dir;
+mod timing;
 mod ui;
 mod video_queue;
 
@@ -11,18 +17,19 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use config::{Cli, Commands, Start};
 use serde_json::{Value, json};
+use session_slot::SessionSlot;
 use std::{
     fs,
     io::{Read, Write},
-    net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket},
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
 };
-use stream_protocol::{Frame, Kind, NutAccessUnitParser, write_packets};
+use stream_protocol::{BurstFec, Frame, Kind, write_packets, write_packets_with_burst_fec};
 
 fn random_u64() -> Result<u64> {
     let mut b = [0u8; 8];
@@ -58,13 +65,23 @@ fn main() -> Result<()> {
         }
     }
     let cli = Arc::new(Cli::parse());
+    cli.validate_capture_options()?;
     // Reject an invalid override even for doctor or a caller-supplied token.
     state_dir::current()?;
+    // The encoder-only control must not read or apply another run's display
+    // recovery journal. Normal startup and desktop doctor still recover it.
+    if cli.test_pattern && matches!(cli.command, Some(Commands::Doctor { .. })) {
+        return encoder::doctor(&cli);
+    }
     if let Err(error) = display::recover() {
         eprintln!("Display recovery still pending: {error:#}");
     }
-    if matches!(cli.command, Some(Commands::Doctor)) {
-        return encoder::doctor(&cli);
+    if let Some(Commands::Doctor { nvenc_timing }) = &cli.command {
+        return if *nvenc_timing {
+            encoder::doctor_nvenc_timing(&cli)
+        } else {
+            encoder::doctor(&cli)
+        };
     }
     anyhow::ensure!(
         cli.ffmpeg.exists(),
@@ -85,7 +102,7 @@ fn main() -> Result<()> {
     println!(
         "TV: enter PC LAN IPv4 + this token. Desktop/audio captured only during a paired session."
     );
-    let active = Arc::new(AtomicBool::new(false));
+    let active = Arc::new(SessionSlot::default());
     let _panel = if cli.command.is_none() {
         Some(ui::spawn(
             &cli,
@@ -145,13 +162,6 @@ impl Drop for CountGuard {
         self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
-struct ActiveGuard(Arc<AtomicBool>);
-impl Drop for ActiveGuard {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
 struct Lines {
     stream: TcpStream,
     buffer: Vec<u8>,
@@ -216,6 +226,33 @@ impl Lines {
     fn error(&mut self, message: impl std::fmt::Display) {
         let _ = self.send(json!({"type":"error","message":message.to_string()}));
     }
+
+    fn final_error(&mut self, message: impl std::fmt::Display) {
+        // Write the complete terminal record before the TCP half-close. A
+        // heartbeat may already be in flight; closing with unread input can
+        // reset TCP before the peer consumes the reason.
+        let mut payload = json!({"type":"error","message":message.to_string()})
+            .to_string()
+            .into_bytes();
+        payload.push(b'\n');
+        if self.stream.write_all(&payload).is_err()
+            || self.stream.shutdown(Shutdown::Write).is_err()
+        {
+            return;
+        }
+        let until = Instant::now() + Duration::from_millis(40);
+        let mut discard = [0u8; 512];
+        while Instant::now() < until {
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || self.stream.set_read_timeout(Some(remaining)).is_err() {
+                break;
+            }
+            match self.stream.read(&mut discard) {
+                Ok(1..) => {}
+                _ => break,
+            }
+        }
+    }
 }
 
 fn client(
@@ -223,7 +260,7 @@ fn client(
     peer: SocketAddr,
     cli: &Cli,
     token: &str,
-    active: Arc<AtomicBool>,
+    active: Arc<SessionSlot>,
     shutdown: Arc<AtomicBool>,
 ) -> Result<()> {
     let mut lines = Lines::new(stream)?;
@@ -259,32 +296,23 @@ fn client(
         );
         return Ok(());
     }
-    if active
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-        .is_err()
-    {
+    let Some(session) = active.claim() else {
         lines.error("PC is already streaming to another TV");
         return Ok(());
-    }
-    let _active = ActiveGuard(active);
-    let result = run_session(&mut lines, peer, cli, &start, shutdown);
+    };
+    let result = run_session(&mut lines, peer, cli, &start, shutdown, session.stop_flag());
     if let Err(e) = &result {
-        lines.error(format!("{e:#}"));
+        lines.final_error(format!("{e:#}"));
+    } else {
+        let _ = lines.stream.shutdown(Shutdown::Both);
     }
-    let _ = lines.stream.shutdown(Shutdown::Both);
     result
 }
 
-struct Capture {
-    child: Arc<Mutex<std::process::Child>>,
-}
-impl Drop for Capture {
-    fn drop(&mut self) {
-        if let Ok(mut c) = self.child.lock() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-    }
+#[derive(PartialEq, Eq)]
+enum SessionEnd {
+    Normal,
+    VideoWorkersEnded,
 }
 
 fn run_session(
@@ -293,28 +321,59 @@ fn run_session(
     cli: &Cli,
     s: &Start,
     shutdown: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
 ) -> Result<()> {
+    let cancelled = || shutdown.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed);
+    if cancelled() {
+        return Ok(());
+    }
     let session_id = random_u64()?;
-    let udp = UdpSocket::bind(if peer.is_ipv4() {
-        "0.0.0.0:0"
-    } else {
-        "[::]:0"
-    })?;
-    udp.connect(SocketAddr::new(peer.ip(), s.udp_port))?;
+    let local = lines
+        .stream
+        .local_addr()
+        .context("Read the PC control connection address")?;
+    let udp = media_socket::connect(local, peer, s.udp_port)?;
     udp.set_write_timeout(Some(Duration::from_millis(20)))?;
     socket2::SockRef::from(&udp).set_send_buffer_size(256 * 1024)?;
     let udp = Arc::new(udp);
-    let _display = display::RefreshGuard::acquire(cli, s.fps)?;
-    let mut child = encoder::spawn(cli, s)?;
-    let mut stdout = child.stdout.take().context("FFmpeg stdout")?;
-    let stderr = child.stderr.take().context("FFmpeg stderr")?;
-    let capture = Capture {
-        child: Arc::new(Mutex::new(child)),
+    let mut isolated_audio = if s.audio && cli.test_isolated_audio {
+        Some(
+            audio_send::IsolatedAudio::open(udp.local_addr()?, udp.peer_addr()?)
+                .context("Configure experimental audio UDP socket")?,
+        )
+    } else {
+        None
     };
-    let stop = Arc::new(AtomicBool::new(false));
+    let audio_network_failed = Arc::new(AtomicBool::new(false));
+    let audio_local_busy_drops = Arc::new(AtomicU64::new(0));
+    let _display = display::RefreshGuard::acquire(cli, s.fps)?;
+    let experimental = cli.reuse_encoder_on_start && !s.audio;
+    let attempt = if experimental {
+        encoder::spawn_reusing_probe(cli, s, &cancelled)
+    } else {
+        encoder::spawn(cli, s, &cancelled)
+    };
+    let (mut capture, mut input) = match attempt {
+        Err(error) if error.is::<encoder::ProbeCancelled>() => return Ok(()),
+        result => result?,
+    };
+    if cancelled() {
+        return Ok(());
+    }
+    let started = json!({"type":"started","session_id":format!("{session_id:016x}"),"width":s.width,"height":s.height,"fps":s.fps,"bitrate_mbps":s.bitrate_mbps,"audio":s.audio,"audio_rate":48000,"audio_channels":2});
+    if experimental {
+        // Publish the session before allowing any prepared video onto UDP.
+        lines.send(started.clone())?;
+    }
+    // Give the validated IDR directly to the pacer, so work scheduled on the
+    // pipe reader cannot evict this picture before the sender claims it.
+    let first = input.pending.next();
+    let diagnostics = capture.diagnostics.clone();
     let epoch = Instant::now();
     let audio_handle = if s.audio {
         let socket = udp.clone();
+        let network_failed = audio_network_failed.clone();
+        let busy_drops = audio_local_busy_drops.clone();
         let mut id = 0u32;
         Some(
             audio::spawn_loopback(stop.clone(), epoch, move |pts, data| {
@@ -327,63 +386,77 @@ fn run_session(
                     data: data.to_vec(),
                 };
                 id = id.wrapping_add(1);
-                write_packets(&f, false, |packet| socket.send(packet).map(|_| ()))
-                    .map_err(|e| e.to_string())
+                write_packets(&f, false, |packet| {
+                    let Some(isolated) = isolated_audio.as_mut() else {
+                        return socket.send(packet).map(|_| ());
+                    };
+                    match isolated.send(packet) {
+                        Ok(audio_send::Outcome::Sent) => Ok(()),
+                        Ok(audio_send::Outcome::DroppedLocalBusy) => {
+                            // Consumed this packet's sequence and timestamp; never retry.
+                            busy_drops.fetch_add(1, Ordering::Relaxed);
+                            Ok(())
+                        }
+                        Err(error) => {
+                            network_failed.store(true, Ordering::Release);
+                            Err(error)
+                        }
+                    }
+                })
+                .map_err(|e| e.to_string())
             })
             .map_err(|e| anyhow::anyhow!("System audio: {e}"))?,
         )
     } else {
         None
     };
-    let stderr_tail = Arc::new(Mutex::new(String::new()));
-    let tail = stderr_tail.clone();
-    let log_thread = thread::spawn(move || {
-        use std::io::BufRead;
-        for l in std::io::BufReader::new(stderr)
-            .lines()
-            .map_while(std::result::Result::ok)
-        {
-            eprintln!("FFmpeg: {l}");
-            if let Ok(mut t) = tail.lock() {
-                *t = l.chars().take(512).collect();
-            }
-        }
-    });
     let last_frame = Arc::new(AtomicU64::new(0));
     let frames = Arc::new(AtomicU64::new(0));
+    let encoded = Arc::new(AtomicU64::new(u64::from(first.is_some())));
+    let max_send_us = Arc::new(AtomicU64::new(0));
+    let preemptions = Arc::new(AtomicU64::new(0));
+    let preemptions_out = preemptions.clone();
+    let encoded_out = encoded.clone();
+    let send_peak = max_send_us.clone();
     let bytes = Arc::new(AtomicU64::new(0));
     let queue = Arc::new(video_queue::VideoQueue::default());
+    let capture_done = Arc::new(AtomicBool::new(false));
+    let reader_done = capture_done.clone();
     let (alive, stop_video, capture_queue) = (last_frame.clone(), stop.clone(), queue.clone());
     // Drain FFmpeg continuously. UDP pacing must never retain a capture surface
     // by blocking the small OS stdout pipe behind a large keyframe.
     let video = thread::spawn(move || -> Result<()> {
         let result = (|| {
-            let mut parser = NutAccessUnitParser::new();
             let mut b = [0u8; 64 * 1024];
-            let mut id = 0u32;
+            let mut id = u32::from(experimental);
+            let mut enqueue = |au: stream_protocol::AccessUnit| {
+                capture_queue.push(Frame {
+                    kind: Kind::Video,
+                    session_id,
+                    frame_id: id,
+                    pts_us: epoch.elapsed().as_micros() as u64,
+                    keyframe: au.keyframe,
+                    data: au.data,
+                });
+                id = id.wrapping_add(1);
+                encoded_out.fetch_add(1, Ordering::Relaxed);
+                alive.store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
+            };
+            for au in input.pending {
+                enqueue(au);
+            }
             while !stop_video.load(Ordering::Relaxed) {
-                let n = stdout.read(&mut b).context("Read encoded HEVC")?;
+                let n = input.stdout.read(&mut b).context("Read encoded HEVC")?;
                 if n == 0 {
                     bail!("Encoder exited");
                 }
-                for au in parser
-                    .push(&b[..n])
-                    .map_err(|e| anyhow::anyhow!("HEVC parser: {e}"))?
-                {
-                    capture_queue.push(Frame {
-                        kind: Kind::Video,
-                        session_id,
-                        frame_id: id,
-                        pts_us: epoch.elapsed().as_micros() as u64,
-                        keyframe: au.keyframe,
-                        data: au.data,
-                    });
-                    id = id.wrapping_add(1);
-                    alive.store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
+                for au in input.parser.push(&b[..n]).context("HEVC parser")? {
+                    enqueue(au);
                 }
             }
             Ok(())
         })();
+        reader_done.store(true, Ordering::Release);
         capture_queue.close();
         result
     });
@@ -395,55 +468,88 @@ fn run_session(
         udp.clone(),
     );
     let pace = cli.pace_mbps;
+    let burst_fec = if cli.video_burst_fec {
+        BurstFec::Video
+    } else if cli.keyframe_burst_fec {
+        BurstFec::Keyframes
+    } else {
+        BurstFec::Off
+    };
+    let fresh_keyframe = cli.fresh_keyframe;
     let sender = thread::spawn(move || -> Result<()> {
         let mut pacer = Pacer::new(pace);
-        while let Some(f) = send_queue.pop() {
+        let mut first = first.map(|au| Frame {
+            kind: Kind::Video,
+            session_id,
+            frame_id: 0,
+            pts_us: 0,
+            keyframe: au.keyframe,
+            data: au.data,
+        });
+        let mut next_keyframe = None;
+        while let Some(f) = first
+            .take()
+            .or_else(|| next_keyframe.take())
+            .or_else(|| send_queue.pop())
+        {
             if stop_send.load(Ordering::Relaxed) {
                 break;
             }
-            write_packets(&f, true, |packet| {
+            let mut cancelled = false;
+            let send_started = Instant::now();
+            let outcome = write_packets_with_burst_fec(&f, true, burst_fec, |packet| {
                 if stop_send.load(Ordering::Relaxed) {
+                    cancelled = true;
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::Interrupted,
                         "Session stopped",
                     ));
                 }
                 pacer.wait(packet.len());
+                if fresh_keyframe && !(experimental && f.frame_id == 0) {
+                    next_keyframe =
+                        send_queue.claim_preempting_keyframe(send_started, Instant::now(), packet);
+                    if next_keyframe.is_some() {
+                        return Err(std::io::ErrorKind::Interrupted.into());
+                    }
+                }
                 socket.send(packet).map(|_| ())
-            })?;
+            });
+            if cancelled {
+                break;
+            }
+            if next_keyframe.is_some() {
+                preemptions_out.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            outcome?;
+            send_peak.fetch_max(send_started.elapsed().as_micros() as u64, Ordering::Relaxed);
             frames_out.fetch_add(1, Ordering::Relaxed);
             bytes_out.fetch_add(f.data.len() as u64, Ordering::Relaxed);
         }
         Ok(())
     });
+    // Kept through teardown; never held by the idle listener or diagnostic commands.
+    let mut session_power =
+        power::SessionPower::new(cli.keep_awake_during_stream, cli.test_pattern);
     // From this point all exit paths converge on teardown, including TCP write errors.
-    let result = (|| -> Result<()> {
-        lines.send(json!({"type":"started","session_id":format!("{session_id:016x}"),"width":s.width,"height":s.height,"fps":s.fps,"bitrate_mbps":s.bitrate_mbps,"audio":s.audio,"audio_rate":48000,"audio_channels":2}))?;
+    let result = (|| -> Result<SessionEnd> {
+        if cancelled() {
+            return Ok(SessionEnd::Normal);
+        }
+        if !experimental {
+            lines.send(started)?;
+        }
         println!(
             "Streaming to {peer}: {}x{}@{} {} Mbps audio={}",
             s.width, s.height, s.fps, s.bitrate_mbps, s.audio
         );
         let mut last_ping = Instant::now();
         let mut last_log = Instant::now();
-        let mut previous = (0, 0);
+        let mut previous = (0, 0, 0);
         loop {
-            if shutdown.load(Ordering::Relaxed) {
+            if shutdown.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
                 break;
-            }
-            if video.is_finished() {
-                bail!("Video pipeline stopped: {}", stderr_tail.lock().unwrap());
-            }
-            if sender.is_finished() {
-                bail!("Video network sender stopped");
-            }
-            if audio_handle.as_ref().is_some_and(|a| a.is_finished()) {
-                bail!("System audio capture stopped; check the default playback device");
-            }
-            if last_ping.elapsed() > Duration::from_secs(10) {
-                bail!("TV heartbeat timed out");
-            }
-            if epoch.elapsed().as_millis() as u64 > last_frame.load(Ordering::Relaxed) + 8000 {
-                bail!("Encoder produced no video for 8 seconds");
             }
             match lines.read()? {
                 Input::Closed => break,
@@ -457,25 +563,59 @@ fn run_session(
                     _ => bail!("Unknown control message"),
                 },
             }
+            // Check Stop/closed control first. A sender finishing on queue
+            // closure is not itself evidence of a network error.
+            if cancelled() {
+                break;
+            }
+            if capture_done.load(Ordering::Acquire) || video.is_finished() || sender.is_finished() {
+                return Ok(SessionEnd::VideoWorkersEnded);
+            }
+            if audio_handle.as_ref().is_some_and(|a| a.is_finished()) {
+                if audio_network_failed.load(Ordering::Acquire) {
+                    bail!(
+                        "Experimental audio network sender stopped; check the connection or disable --test-isolated-audio"
+                    );
+                }
+                bail!("System audio capture stopped; check the default playback device");
+            }
+            if last_ping.elapsed() > Duration::from_secs(10) {
+                bail!("TV heartbeat timed out");
+            }
+            if epoch.elapsed().as_millis() as u64 > last_frame.load(Ordering::Relaxed) + 8000 {
+                bail!("Encoder produced no video for 8 seconds");
+            }
+            session_power.on_video_progress(frames.load(Ordering::Relaxed));
             if last_log.elapsed() > Duration::from_secs(2) {
                 let f = frames.load(Ordering::Relaxed);
                 let b = bytes.load(Ordering::Relaxed);
+                let e = encoded.load(Ordering::Relaxed);
+                let peak_ms = max_send_us.swap(0, Ordering::Relaxed) as f64 / 1000.0;
                 let sec = last_log.elapsed().as_secs_f64();
                 println!(
-                    "send {:.1} fps | {:.1} Mbps encoded | {} congestion drops",
+                    "send {:.1} fps | {:.1} Mbps encoded | {} congestion drops | encoder {:.1} fps | send frame max {:.1} ms | {} superseded in flight",
                     (f - previous.0) as f64 / sec,
                     (b - previous.1) as f64 * 8.0 / sec / 1e6,
-                    queue.dropped()
+                    queue.dropped(),
+                    (e - previous.2) as f64 / sec,
+                    peak_ms,
+                    preemptions.load(Ordering::Relaxed)
                 );
-                previous = (f, b);
+                previous = (f, b, e);
                 last_log = Instant::now();
             }
         }
-        Ok(())
+        Ok(SessionEnd::Normal)
     })();
+    let unexpected_capture_end =
+        matches!(result, Ok(SessionEnd::VideoWorkersEnded)) && capture_done.load(Ordering::Acquire);
     stop.store(true, Ordering::Relaxed);
     queue.close();
+    if unexpected_capture_end {
+        capture.give_stderr_time_to_finish();
+    }
     drop(capture); // unblock encoder pipe before joining reader
+    let capture_cause = diagnostics.lock().ok().and_then(|d| d.cause());
     let video_result = video
         .join()
         .map_err(|_| anyhow::anyhow!("Video worker panicked"))?;
@@ -489,16 +629,29 @@ fn run_session(
             _ => {}
         }
     }
-    let _ = log_thread.join();
+    if s.audio && cli.test_isolated_audio {
+        eprintln!(
+            "Experimental audio: {} isolated local UDP busy drops",
+            audio_local_busy_drops.load(Ordering::Relaxed)
+        );
+    }
     println!("Session {peer} ended");
-    result?;
-    if let Err(e) = sender_result {
+    if let Err(e) = &sender_result {
         eprintln!("Sender ended: {e:#}");
     }
-    if let Err(e) = video_result
+    if let Err(e) = &video_result
         && !shutdown.load(Ordering::Relaxed)
     {
         eprintln!("Video ended: {e:#}");
+    }
+    if matches!(result?, SessionEnd::VideoWorkersEnded) && !shutdown.load(Ordering::Relaxed) {
+        if sender_result.is_err() {
+            bail!("Video network sender stopped");
+        }
+        if let Some(cause) = capture_cause {
+            bail!("{}", cause.message());
+        }
+        bail!("Video pipeline stopped; check the PC log");
     }
     Ok(())
 }
@@ -536,6 +689,27 @@ impl Pacer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn terminal_error_survives_unread_control_heartbeats() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        peer.write_all(b"{\"type\":\"ping\"}\n{\"type\":\"ping\"}\n")
+            .unwrap();
+        let reporter = thread::spawn(move || {
+            Lines::new(server).unwrap().final_error("fixed diagnostic");
+        });
+        let mut message = String::new();
+        peer.read_to_string(&mut message).unwrap();
+        peer.shutdown(Shutdown::Write).unwrap();
+        reporter.join().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(message.trim()).unwrap(),
+            json!({"type": "error", "message": "fixed diagnostic"})
+        );
+    }
+
     #[test]
     fn pacing_preserves_small_oversleep_credit() {
         let mut p = Pacer::new(80);

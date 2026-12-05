@@ -73,7 +73,8 @@ def parse_packet(data: bytes) -> Packet:
     if count != math.ceil(size / PAYLOAD) or length != len(data) - HEADER.size:
         raise ValueError("invalid fragment count or length")
     if flags & 2:
-        if idx != count or length != PAYLOAD:
+        odd = count >= 2 and idx == count + 1
+        if (idx != count and not odd) or length != PAYLOAD:
             raise ValueError("invalid parity fragment")
     elif idx >= count or length != min(PAYLOAD, size - idx * PAYLOAD):
         raise ValueError("invalid data fragment")
@@ -120,7 +121,7 @@ class Reassembler:
                 self.delivered.append(discarded)
                 self.evicted += 1
             self.pending[key] = {
-                "first": now, "last": now, "packet": packet, "parts": {}, "parity": None,
+                "first": now, "last": now, "packet": packet, "parts": {}, "parities": {}, "repaired": False,
             }
         entry = self.pending[key]
         first = entry["packet"]
@@ -129,23 +130,35 @@ class Reassembler:
         ):
             raise ValueError("conflicting fragment metadata")
         if packet.parity:
-            if entry["parity"] is None:
-                entry["parity"] = packet.payload
+            if packet.index not in entry["parities"]:
+                entry["parities"][packet.index] = packet.payload
                 entry["last"] = now
         elif packet.index not in entry["parts"]:
             entry["parts"][packet.index] = packet.payload
             entry["last"] = now
         parts = entry["parts"]
-        if len(parts) + 1 == packet.count and entry["parity"] is not None:
-            missing = next(i for i in range(packet.count) if i not in parts)
-            recovered = bytearray(entry["parity"])
-            for part in parts.values():
-                for index, byte in enumerate(part):
-                    recovered[index] ^= byte
-            parts[missing] = bytes(recovered[: min(PAYLOAD, packet.size - missing * PAYLOAD)])
-            self.recovered += 1
+        if 0 < packet.count - len(parts) <= 2:
+            for stripe in (1, 0):
+                parity = entry["parities"].get(packet.count + stripe)
+                if parity is None or (stripe == 0 and len(parts) + 1 != packet.count):
+                    continue
+                indices = range(stripe, packet.count, 2 if stripe else 1)
+                missing_indices = [i for i in indices if i not in parts]
+                if len(missing_indices) != 1:
+                    continue
+                missing = missing_indices[0]
+                recovered = bytearray(parity)
+                for i in indices:
+                    if i == missing:
+                        continue
+                    for index, byte in enumerate(parts[i]):
+                        recovered[index] ^= byte
+                parts[missing] = bytes(recovered[: min(PAYLOAD, packet.size - missing * PAYLOAD)])
+                entry["repaired"] = True
         if len(parts) != packet.count:
             return None
+        if entry["repaired"]:
+            self.recovered += 1
         data = b"".join(parts[i] for i in range(packet.count))
         self.max_assembly_seconds = max(self.max_assembly_seconds, now - entry["first"])
         if packet.keyframe:
