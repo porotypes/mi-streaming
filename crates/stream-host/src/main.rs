@@ -2,6 +2,7 @@ mod audio;
 mod config;
 mod display;
 mod encoder;
+mod media_socket;
 #[path = "../../common/state_dir.rs"]
 mod state_dir;
 mod ui;
@@ -14,7 +15,7 @@ use serde_json::{Value, json};
 use std::{
     fs,
     io::{Read, Write},
-    net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket},
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -295,12 +296,11 @@ fn run_session(
     shutdown: Arc<AtomicBool>,
 ) -> Result<()> {
     let session_id = random_u64()?;
-    let udp = UdpSocket::bind(if peer.is_ipv4() {
-        "0.0.0.0:0"
-    } else {
-        "[::]:0"
-    })?;
-    udp.connect(SocketAddr::new(peer.ip(), s.udp_port))?;
+    let local = lines
+        .stream
+        .local_addr()
+        .context("Read the PC control connection address")?;
+    let udp = media_socket::connect(local, peer, s.udp_port)?;
     udp.set_write_timeout(Some(Duration::from_millis(20)))?;
     socket2::SockRef::from(&udp).set_send_buffer_size(256 * 1024)?;
     let udp = Arc::new(udp);

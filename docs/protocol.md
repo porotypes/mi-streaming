@@ -14,6 +14,8 @@ The server replies after validation:
 
 `session_id` is exactly 16 lowercase hexadecimal digits encoding a u64. Failure: `{"type":"error","message":"..."}`. One active client. TCP connection ownership defines session lifetime. Client sends `{"type":"ping"}` every 2 seconds; server responds `{"type":"pong"}`. A client that is silent for 10 seconds is disconnected. `{"type":"stop"}` ends the session. Encoder/capture errors terminate the session with an error message. UDP is sent only to the TCP peer address and advertised port. Token is required, compared before starting capture. This protocol is for a trusted LAN: token and media are unencrypted.
 
+The host binds media UDP to the concrete PC address of the accepted TCP connection, using an ephemeral source port. The receiver verifies the sender IP against its TCP peer before parsing media; it does not require a specific UDP source port. The advertised port is the TV destination port. No routing changes or relaxed source checks are required.
+
 All UDP integers are unsigned and big endian. Datagrams are at most 1200 bytes, header 40 bytes, payload capacity 1160 bytes.
 
 | Offset | Size | Field |
