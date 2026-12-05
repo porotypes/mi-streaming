@@ -1,0 +1,83 @@
+name: Build Mi Streaming v0.1.0
+on:
+  push:
+    branches: [codex/release-v0.1.0]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: 3ade1cfce579ad509a1b8b50c4853bdf6ed3b55d
+          persist-credentials: false
+      - name: Prepare Windows and Android toolchains
+        run: |
+          if ((git rev-parse HEAD) -ne '3ade1cfce579ad509a1b8b50c4853bdf6ed3b55d') { throw 'Wrong source commit' }
+          if ($env:JAVA_HOME_17_X64) { $env:JAVA_HOME = $env:JAVA_HOME_17_X64 }
+          if (!(Test-Path "$env:JAVA_HOME/bin/java.exe")) { throw 'Missing JDK' }
+          "JAVA_HOME=$env:JAVA_HOME" >> $env:GITHUB_ENV
+          $sdk = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { $env:ANDROID_SDK_ROOT }
+          if (!$sdk) { throw 'Missing Android SDK' }
+          "ANDROID_HOME=$sdk" >> $env:GITHUB_ENV
+          "ANDROID_SDK_ROOT=$sdk" >> $env:GITHUB_ENV
+          $manager = Get-ChildItem "$sdk/cmdline-tools/*/bin/sdkmanager.bat" | Select-Object -First 1
+          if (!$manager) { throw 'Missing Android SDK manager' }
+          & $manager.FullName "--sdk_root=$sdk" 'platforms;android-35' 'build-tools;35.0.0' 'platform-tools'
+          if ($LASTEXITCODE -ne 0) { throw 'Android SDK components unavailable' }
+          & rustup default stable-x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'No x64 MSVC Rust toolchain' }
+          & node --version
+          if ($LASTEXITCODE -ne 0) { throw 'No Node.js' }
+          # Only change the download origin. All locked versions and SRI hashes are retained.
+          $lock = Join-Path $env:GITHUB_WORKSPACE 'desktop-ui/package-lock.json'
+          $old = [IO.File]::ReadAllText($lock)
+          $new = $old.Replace('https://registry.npmmirror.com/', 'https://registry.npmjs.org/')
+          [IO.File]::WriteAllText($lock, $new, [Text.UTF8Encoding]::new($false))
+      - name: Build release binaries and run tests
+        run: |
+          & ./scripts/build.ps1
+          # Restore the checked-in lock before final dependency-license verification and packaging.
+          & git restore -- desktop-ui/package-lock.json
+          if ($LASTEXITCODE -ne 0) { throw 'Could not restore lockfile' }
+          & ./scripts/collect-licenses.ps1
+          & git diff --exit-code
+          if ($LASTEXITCODE -ne 0) { throw 'Unexpected tracked source change' }
+      - name: Verify Windows host and Android package
+        run: |
+          & ./artifacts/mi-stream-host.exe --help
+          if ($LASTEXITCODE -ne 0) { throw 'Host executable failed to start' }
+          & "$env:ANDROID_HOME/build-tools/35.0.0/apksigner.bat" verify --min-sdk-version 29 --print-certs ./artifacts/mi-stream-tv-debug.apk
+          if ($LASTEXITCODE -ne 0) { throw 'TV APK failed signature checks' }
+      - name: Build portable packages and verify their integrity
+        run: |
+          & ./scripts/setup-ffmpeg.ps1
+          & ./scripts/package.ps1 -Zip
+          & python ./scripts/verify-package.py ./artifacts/MiStreaming-windows-x64.zip
+          if ($LASTEXITCODE -ne 0) { throw 'ZIP failed integrity check' }
+          $manifest = Get-Content ./artifacts/single-file-manifest.json -Raw | ConvertFrom-Json
+          $exe = Get-Item ./artifacts/MiStreaming.exe
+          if ($manifest.size -ne $exe.Length -or $manifest.sha256 -ine (Get-FileHash $exe).Hash) {
+            throw 'Single-file package failed integrity check'
+          }
+          $out = New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP 'mi-streaming-release')
+          $apkHash = (Get-FileHash ./artifacts/mi-stream-tv-debug.apk).Hash
+          $packagedApkHash = (Get-FileHash ./artifacts/MiStreaming/artifacts/mi-stream-tv-debug.apk).Hash
+          if ($apkHash -ine $packagedApkHash) { throw 'TV APK differs from packaged copy' }
+          Copy-Item ./artifacts/MiStreaming.exe, ./artifacts/MiStreaming-windows-x64.zip, ./artifacts/mi-stream-tv-debug.apk $out
+          Get-ChildItem -LiteralPath $out -File | Sort-Object Name | ForEach-Object {
+            "$((Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant())  $($_.Name)"
+          } | Set-Content (Join-Path $out 'SHA256SUMS.txt') -Encoding ascii
+          "MI_RELEASE_OUT=$($out.FullName)" >> $env:GITHUB_ENV
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mi-streaming-v0.1.0-windows-x64
+          path: ${{ env.MI_RELEASE_OUT }}
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 2
