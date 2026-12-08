@@ -1,0 +1,101 @@
+name: Stage verified Mi Streaming Windows portable release
+on:
+  push:
+    branches: [codex/release-v0.1.0]
+    paths: ['.github/workflows/stage-external-v0.1.0.yml', 'release-tools/make-lightweight.py']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  candidate:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      ORIGINAL: ${{ github.workspace }}/release-input
+      OUTPUT: ${{ github.workspace }}/release-output
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: 3ade1cfce579ad509a1b8b50c4853bdf6ed3b55d
+          path: pinned-source
+          persist-credentials: false
+      - name: Verify preserved build and stage dependency-light release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $audited = gh api repos/porotypes/mi-streaming/actions/runs/48033243832 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $audited.conclusion -cne 'success' -or $audited.head_sha -cne '13e4c629b2b2be4a73e87f59767d9c1cb5e4febd') { throw 'Exact audit run not verified' }
+          $preserved = gh api repos/porotypes/mi-streaming/actions/artifacts/16155267956 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $preserved.expired -or $preserved.workflow_run.id -ne 48033243832) { throw 'Preserved inputs not verified' }
+          gh run download 48033243832 -R porotypes/mi-streaming -n mi-streaming-v0.1.0-preserved-zip-apk -D $env:ORIGINAL
+          if ($LASTEXITCODE -ne 0) { throw 'Audited package download failed' }
+          $binaries = @('MiStreaming-windows-x64.zip','mi-stream-tv-debug.apk')
+          foreach ($asset in $binaries) {
+            $record = @(Get-Content (Join-Path $env:ORIGINAL 'SHA256SUMS.txt') | Where-Object { $_.EndsWith("  $asset") })
+            if ($record.Count -ne 1 -or $record[0] -notmatch '^[0-9a-fA-F]{64}  ') { throw "Malformed checksum for $asset" }
+            if ((Get-FileHash (Join-Path $env:ORIGINAL $asset)).Hash -ine $record[0].Substring(0,64)) { throw "Checksum mismatch: $asset" }
+          }
+          $originalZip = Join-Path $env:ORIGINAL 'MiStreaming-windows-x64.zip'
+          $ready = Join-Path $env:OUTPUT 'MiStreaming-v0.1.0-windows-x64-portable.zip'
+          New-Item -ItemType Directory -Force $env:OUTPUT | Out-Null
+          python ./pinned-source/scripts/verify-package.py $originalZip
+          if ($LASTEXITCODE -ne 0) { throw 'Original portable verification failed' }
+          python ./release-tools/make-lightweight.py $originalZip $ready
+          if ($LASTEXITCODE -ne 0) { throw 'Dependency-light package verification failed' }
+          Copy-Item (Join-Path $env:ORIGINAL 'mi-stream-tv-debug.apk') (Join-Path $env:OUTPUT 'mi-stream-tv-v0.1.0-debug.apk')
+      - name: Verify portable app startup with local dependencies
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sample = Join-Path $env:RUNNER_TEMP 'portable-check'
+          $deps = Join-Path $env:RUNNER_TEMP 'portable-deps-fixture'
+          Expand-Archive -LiteralPath (Join-Path $env:OUTPUT 'MiStreaming-v0.1.0-windows-x64-portable.zip') -DestinationPath $sample
+          Expand-Archive -LiteralPath (Join-Path $env:ORIGINAL 'MiStreaming-windows-x64.zip') -DestinationPath $deps
+          $root = Join-Path $sample 'MiStreaming'
+          $actual = Join-Path $root 'artifacts/mi-stream-tv-debug.apk'
+          if ((Get-FileHash $actual).Hash -ine (Get-FileHash (Join-Path $env:OUTPUT 'mi-stream-tv-v0.1.0-debug.apk')).Hash) { throw 'APK differs' }
+          foreach ($dependency in @('ffmpeg','adb','webview2')) { if (Test-Path (Join-Path $root "tools/$dependency")) { throw "Unexpected bundled dependency: $dependency" } }
+          foreach ($dependency in @('ffmpeg','adb')) { Copy-Item (Join-Path $deps "MiStreaming/tools/$dependency") (Join-Path $root "tools/$dependency") -Recurse }
+          $hostExe = Join-Path $root 'mi-stream-host.exe'
+          $desktop = Join-Path $root 'mi-stream-desktop.exe'
+          & $hostExe --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'Host would not start in restored install layout' }
+          foreach ($binary in @($hostExe,$desktop)) { "$(Split-Path $binary -Leaf) Authenticode: $((Get-AuthenticodeSignature $binary).Status)" }
+          $env:MI_STREAM_STATE_DIR = Join-Path $env:RUNNER_TEMP 'mi-smoke-state'
+          $ui = Start-Process -FilePath $desktop -WorkingDirectory $root -ArgumentList @('--bind','127.0.0.1','--port','31210') -PassThru
+          try {
+            $until = (Get-Date).AddSeconds(35)
+            do {
+              Start-Sleep -Milliseconds 500
+              $ui.Refresh()
+              if ($ui.HasExited) { throw 'Desktop app exited before opening' }
+              $children = @(Get-CimInstance Win32_Process | Where-Object { $_.ParentProcessId -eq $ui.Id })
+              $renderer = @($children | Where-Object { $_.Name -ieq 'msedgewebview2.exe' })
+              $child = @($children | Where-Object { $_.Name -ieq 'mi-stream-host.exe' })
+            } until (($renderer.Count -gt 0 -and $child.Count -eq 1 -and $ui.MainWindowHandle -ne 0) -or (Get-Date) -gt $until)
+            if ($renderer.Count -eq 0 -or $child.Count -ne 1 -or $ui.MainWindowHandle -eq 0) { throw 'Desktop window, companion host or WebView2 did not come up' }
+            'Windows desktop window, companion host and WebView2 started with the documented dependency layout.'
+          } finally {
+            if (!$ui.HasExited) {
+              [void]$ui.CloseMainWindow()
+              if (!$ui.WaitForExit(8000)) { $ui.Kill() }
+            }
+          }
+          Get-ChildItem -LiteralPath $env:OUTPUT -File | Sort-Object Name | ForEach-Object {
+            "$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)"
+          } | Set-Content (Join-Path $env:OUTPUT 'SHA256SUMS.txt') -Encoding ascii
+          Get-Content (Join-Path $env:OUTPUT 'SHA256SUMS.txt')
+      - name: Stage verified public-release payload without publishing
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mi-streaming-v0.1.0-release-payload
+          path: ${{ env.OUTPUT }}
+          retention-days: 30
+          if-no-files-found: error
