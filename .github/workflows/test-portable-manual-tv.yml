@@ -1,0 +1,44 @@
+name: Test portable Windows launcher without ADB
+on:
+  pull_request:
+    branches: [codex/release-v0.1.0]
+    paths:
+      - 'release-tools/make-lightweight.py'
+      - 'release-tools/test-portable-manual-tv.ps1'
+      - '.github/workflows/test-portable-manual-tv.yml'
+permissions:
+  actions: read
+  contents: read
+jobs:
+  portable:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Fetch and verify retained and published comparison packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'mi-manual-tv'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          gh run download 48033243832 -R porotypes/mi-streaming -n mi-streaming-v0.1.0-preserved-zip-apk -D $dir
+          if ($LASTEXITCODE -ne 0) { throw 'Audited Windows input unavailable' }
+          $original = Join-Path $dir 'MiStreaming-windows-x64.zip'
+          if ((Get-FileHash -LiteralPath $original).Hash -ine '5abb6faecd077b56ab486155d6ee9bc8d17b32fffc123b5388bccb518928e892') {
+            throw 'Audited Windows input hash changed'
+          }
+          $baseline = Join-Path $dir 'published-v0.1.0.zip'
+          Invoke-WebRequest 'https://github.com/porotypes/mi-streaming/releases/download/v0.1.0/MiStreaming-v0.1.0-windows-x64-portable.zip' -OutFile $baseline -TimeoutSec 60
+          if ((Get-FileHash -LiteralPath $baseline).Hash -ine '696ddb9f71ab6a71b337db777d52be2e4d8bf814461c50e047a6f9ac2b193a1e') {
+            throw 'Published v0.1.0 baseline hash changed'
+          }
+          $candidate = Join-Path $dir 'candidate.zip'
+          python ./release-tools/make-lightweight.py $original $candidate
+          if ($LASTEXITCODE -ne 0) { throw 'Could not stage candidate for test' }
+          & ./release-tools/test-portable-manual-tv.ps1 -BundledZip $original -BaselineZip $baseline -CandidateZip $candidate
