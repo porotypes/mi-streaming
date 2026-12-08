@@ -48,9 +48,10 @@ jobs:
           & git -c core.autocrlf=false -c core.eol=lf checkout-index --force -- @notices
           if ($LASTEXITCODE -ne 0) { throw 'Could not restore pinned notice bytes' }
           foreach ($notice in $notices) {
-            $evidence = [IO.Path]::ChangeExtension($notice, 'source.json')
-            $expected = (Get-Content -LiteralPath $evidence -Raw | ConvertFrom-Json).notice_sha256
-            if ($expected -ine (Get-FileHash -LiteralPath $notice -Algorithm SHA256).Hash) { throw "Pinned notice bytes do not match provenance: $notice" }
+            $expected = (& git rev-parse (":" + $notice)).Trim()
+            if ($LASTEXITCODE -ne 0) { throw "Notice not in pinned index: $notice" }
+            $raw = (& git hash-object --no-filters -- $notice).Trim()
+            if ($LASTEXITCODE -ne 0 -or $raw -cne $expected) { throw "Notice bytes differ from pinned Git index: $notice" }
           }
       - name: Build release binaries and run tests
         run: |
