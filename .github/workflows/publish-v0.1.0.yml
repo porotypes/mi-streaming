@@ -1,0 +1,105 @@
+name: Publish verified Mi Streaming v0.1.0 Windows portable release
+on:
+  push:
+    branches: [codex/release-v0.1.0]
+    paths: ['.github/workflows/publish-v0.1.0.yml']
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: publish-mi-streaming-v0.1.0
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: porotypes/mi-streaming
+      REV: 3ade1cfce579ad509a1b8b50c4853bdf6ed3b55d
+      STAGE: "48033752660"
+      STAGE_SHA: 2354f0c22478ae436a5800da51cf2338f959aa82
+      ARTIFACT: "16155411359"
+    steps:
+      - name: Verify staged Windows payload and create draft
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=v0.1.0
+          dir="$RUNNER_TEMP/release"
+          mkdir -p "$dir"
+          gh api "repos/$GH_REPO/actions/runs/$STAGE" > "$dir/run.json"
+          jq -e --arg src "$STAGE_SHA" '.conclusion == "success" and .head_sha == $src' "$dir/run.json" >/dev/null
+          gh api "repos/$GH_REPO/actions/artifacts/$ARTIFACT" | jq -e --arg id "$STAGE" '.expired == false and .name == "mi-streaming-v0.1.0-release-payload" and (.workflow_run.id|tostring) == $id' >/dev/null
+          gh run download "$STAGE" -n mi-streaming-v0.1.0-release-payload -D "$dir/payload"
+          cd "$dir/payload"
+          [[ "$(find . -maxdepth 1 -type f | wc -l)" == 3 ]]
+          tr -d '\r' < SHA256SUMS.txt > "$dir/checksums.lf"
+          grep -Ex '[a-f0-9]{64}  MiStreaming-v0.1.0-windows-x64-portable.zip' "$dir/checksums.lf" >/dev/null
+          grep -Ex '[a-f0-9]{64}  mi-stream-tv-v0.1.0-debug.apk' "$dir/checksums.lf" >/dev/null
+          [[ "$(wc -l < "$dir/checksums.lf")" == 2 ]]
+          sha256sum -c "$dir/checksums.lf"
+          gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" > "$dir/tags.json"
+          existing_tag="$(jq -r --arg ref "refs/tags/$tag" '.[]|select(.ref==$ref)|.object.sha' "$dir/tags.json")"
+          if [[ -n "$existing_tag" && "$existing_tag" != "$REV" ]]; then
+            echo 'Unexpected existing v0.1.0 Git ref; left untouched.'; exit 1
+          fi
+          gh api "repos/$GH_REPO/releases?per_page=100" > "$dir/releases.json"
+          existing="$(jq -c --arg tag "$tag" '.[]|select(.tag_name==$tag)' "$dir/releases.json")"
+          if [[ -z "$existing" ]]; then
+            cat > "$dir/notes.md" <<'NOTES'
+          Mi Streaming 首个 Windows 便携版本，包含 PC 端、Android TV 调试 APK 和两端的校验值。
+
+          **Windows 10/11 x64：** 解压 `MiStreaming-v0.1.0-windows-x64-portable.zip`。按包内 `START-HERE.txt` 从原发布方取得 FFmpeg 9.0.2、Android Platform-Tools；需要时安装 Microsoft Edge WebView2 Runtime。依赖放好后双击 `start.cmd`。本版不捆绑这三项第三方二进制。
+
+          **电视：** APK 使用 Android 调试签名。旧版若由不同证书签名，不能直接覆盖。不要为尝试升级自动卸载旧版。Windows 程序未附发行者签名；请核对 `SHA256SUMS.txt`。
+
+          **验收范围：** Windows 原生构建与 Rust 测试、解包后 PC 界面进程/本地串流服务/WebView2 启动，以及 APK 包名、版本及签名已核验。未验证特定 NVIDIA + Wi‑Fi + 电视组合的端到端帧率，不承诺原 5 fps 问题已解决。
+
+          [构建记录](https://github.com/porotypes/mi-streaming/actions/runs/48022969234) · [原生核验](https://github.com/porotypes/mi-streaming/actions/runs/48033243832)
+          NOTES
+            gh release create "$tag" --draft --target "$REV" --title "Mi Streaming v0.1.0" --notes-file "$dir/notes.md"
+            gh api "repos/$GH_REPO/releases?per_page=100" > "$dir/releases.json"
+            existing="$(jq -c --arg tag "$tag" '.[]|select(.tag_name==$tag)' "$dir/releases.json")"
+          fi
+          jq -e --arg src "$REV" '.draft == true and .target_commitish == $src' <<< "$existing" >/dev/null
+          id="$(jq -r '.id' <<< "$existing")"
+          for asset in MiStreaming-v0.1.0-windows-x64-portable.zip mi-stream-tv-v0.1.0-debug.apk SHA256SUMS.txt; do
+            hash="$(sha256sum "$asset" | cut -d ' ' -f1)"
+            bytes="$(wc -c < "$asset")"
+            gh api "repos/$GH_REPO/releases/$id/assets" > "$dir/assets.json"
+            current="$(jq -c --arg n "$asset" '.[]|select(.name==$n)' "$dir/assets.json")"
+            if [[ -z "$current" ]]; then
+              gh release upload "$tag" "$asset"
+              gh api "repos/$GH_REPO/releases/$id/assets" > "$dir/assets.json"
+              current="$(jq -c --arg n "$asset" '.[]|select(.name==$n)' "$dir/assets.json")"
+            fi
+            jq -e --arg digest "sha256:$hash" --argjson sz "$bytes" '.state == "uploaded" and .size == $sz and .digest == $digest' <<< "$current" >/dev/null
+          done
+          gh api "repos/$GH_REPO/releases/$id/assets" | jq -e 'length == 3' >/dev/null
+          echo "RELEASE_ID=$id" >> "$GITHUB_ENV"
+      - name: Publish pinned draft and verify public URLs
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/release/payload"
+          metadata="$(gh api "repos/$GH_REPO/releases/$RELEASE_ID")"
+          jq -e --arg src "$REV" '.draft == true and .tag_name == "v0.1.0" and .target_commitish == $src and (.assets|length) == 3' <<< "$metadata" >/dev/null
+          gh release edit v0.1.0 --draft=false
+          public="$(gh api "repos/$GH_REPO/releases/tags/v0.1.0")"
+          jq -e '.draft == false and .tag_name == "v0.1.0" and (.assets|length) == 3' <<< "$public" >/dev/null
+          ref="$(gh api "repos/$GH_REPO/git/ref/tags/v0.1.0")"
+          sha="$(jq -r '.object.sha' <<< "$ref")"
+          if [[ "$(jq -r '.object.type' <<< "$ref")" == tag ]]; then
+            sha="$(gh api "repos/$GH_REPO/git/tags/$sha" --jq .object.sha)"
+          fi
+          [[ "$sha" == "$REV" ]]
+          mkdir -p "$RUNNER_TEMP/release/public"
+          for asset in MiStreaming-v0.1.0-windows-x64-portable.zip mi-stream-tv-v0.1.0-debug.apk SHA256SUMS.txt; do
+            url="$(jq -r --arg asset "$asset" '.assets[]|select(.name==$asset)|.browser_download_url' <<< "$public")"
+            [[ "$url" == "https://github.com/porotypes/mi-streaming/releases/download/v0.1.0/$asset" ]]
+            curl --fail --location --silent --show-error --retry 2 "$url" -o "$RUNNER_TEMP/release/public/$asset"
+            cmp "$asset" "$RUNNER_TEMP/release/public/$asset"
+            printf 'Verified %s\n' "$url"
+          done
+          jq -r '.html_url' <<< "$public"
