@@ -14,8 +14,8 @@ jobs:
       run:
         shell: pwsh
     env:
-      CANDIDATE: ${{ runner.temp }}/mi-candidate
-      EVIDENCE: ${{ runner.temp }}/mi-evidence
+      CANDIDATE: ${{ github.workspace }}/.mi-candidate
+      EVIDENCE: ${{ github.workspace }}/.mi-evidence
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -98,13 +98,19 @@ jobs:
             $reader = [IO.StreamReader]::new($entry.Open())
             try { $manifest = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
           } finally { $pkg.Dispose() }
+          $matched = 0
           foreach ($file in $manifest.files) {
+            # The portable command shim and edition-specific guide are deliberately
+            # not shared payload files. Both copies have their own manifests.
+            if ($file.path -cin @('start.cmd','START-HERE.txt')) { continue }
             $local = Join-Path $cache $file.path
             if ((Get-Item -LiteralPath $local).Length -ne $file.size -or (Get-FileHash -LiteralPath $local).Hash -ine $file.sha256) {
               throw "EXE and portable package differ: $($file.path)"
             }
+            $matched++
           }
-          "All $($manifest.files.Count) portable payload files match the EXE cache byte-for-byte." | Tee-Object (Join-Path $env:EVIDENCE 'payload-comparison.txt')
+          if ($matched -ne $manifest.files.Count - 2) { throw 'Unexpected shared payload count' }
+          "All $matched shared portable payload files match the EXE cache byte-for-byte." | Tee-Object (Join-Path $env:EVIDENCE 'payload-comparison.txt')
           "MI_VETTED_CACHE=$cache" >> $env:GITHUB_ENV
       - name: Record executable signatures APK identity and dependency provenance
         timeout-minutes: 5
