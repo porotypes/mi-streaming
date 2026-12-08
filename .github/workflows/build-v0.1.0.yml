@@ -1,97 +1,161 @@
-name: Build Mi Streaming v0.1.0
+name: Verify and retain Mi Streaming v0.1.0 candidate
 on:
   push:
     branches: [codex/release-v0.1.0]
+    paths: ['.github/workflows/build-v0.1.0.yml']
 permissions:
+  actions: read
   contents: read
 jobs:
-  windows:
+  native-verification:
     runs-on: windows-2022
-    timeout-minutes: 45
+    timeout-minutes: 18
     defaults:
       run:
         shell: pwsh
+    env:
+      CANDIDATE: ${{ runner.temp }}/mi-candidate
+      EVIDENCE: ${{ runner.temp }}/mi-evidence
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: 3ade1cfce579ad509a1b8b50c4853bdf6ed3b55d
           persist-credentials: false
-      - name: Prepare Windows and Android toolchains
+      - name: Download exact successful candidate and check original hashes
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if ((git rev-parse HEAD) -ne '3ade1cfce579ad509a1b8b50c4853bdf6ed3b55d') { throw 'Wrong source commit' }
-          if ($env:JAVA_HOME_17_X64) { $env:JAVA_HOME = $env:JAVA_HOME_17_X64 }
-          if (!(Test-Path "$env:JAVA_HOME/bin/java.exe")) { throw 'Missing JDK' }
-          "JAVA_HOME=$env:JAVA_HOME" >> $env:GITHUB_ENV
-          $sdk = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { $env:ANDROID_SDK_ROOT }
-          if (!$sdk) { throw 'Missing Android SDK' }
-          "ANDROID_HOME=$sdk" >> $env:GITHUB_ENV
-          "ANDROID_SDK_ROOT=$sdk" >> $env:GITHUB_ENV
-          $manager = Get-ChildItem "$sdk/cmdline-tools/*/bin/sdkmanager.bat" | Select-Object -First 1
-          if (!$manager) { throw 'Missing Android SDK manager' }
-          & $manager.FullName "--sdk_root=$sdk" 'platforms;android-35' 'build-tools;35.0.0' 'platform-tools'
-          if ($LASTEXITCODE -ne 0) { throw 'Android SDK components unavailable' }
-          & rustup default stable-x86_64-pc-windows-msvc
-          if ($LASTEXITCODE -ne 0) { throw 'No x64 MSVC Rust toolchain' }
-          & node --version
-          if ($LASTEXITCODE -ne 0) { throw 'No Node.js' }
-          # Only change the download origin. All locked versions and SRI hashes are retained.
-          $lock = Join-Path $env:GITHUB_WORKSPACE 'desktop-ui/package-lock.json'
-          $old = [IO.File]::ReadAllText($lock)
-          $new = $old.Replace('https://registry.npmmirror.com/', 'https://registry.npmjs.org/')
-          [IO.File]::WriteAllText($lock, $new, [Text.UTF8Encoding]::new($false))
-      - name: Preserve exact upstream notice bytes on Windows
-        run: |
-          # The Windows checkout may translate LF to CRLF. Restore the exact
-          # bytes from the pinned index; keep the provenance check intact.
-          $notices = @(git ls-files 'scripts/third-party-licenses/*.LICENSE')
-          if ($LASTEXITCODE -ne 0 -or !$notices.Count) { throw 'Pinned notices not found' }
-          & git -c core.autocrlf=false -c core.eol=lf checkout-index --force -- @notices
-          if ($LASTEXITCODE -ne 0) { throw 'Could not restore pinned notice bytes' }
-          foreach ($notice in $notices) {
-            $expected = (& git rev-parse (":" + $notice)).Trim()
-            if ($LASTEXITCODE -ne 0) { throw "Notice not in pinned index: $notice" }
-            $raw = (& git hash-object --no-filters -- $notice).Trim()
-            if ($LASTEXITCODE -ne 0 -or $raw -cne $expected) { throw "Notice bytes differ from pinned Git index: $notice" }
+          $ErrorActionPreference = 'Stop'
+          $run = gh api repos/porotypes/mi-streaming/actions/runs/48022969234 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $run.conclusion -cne 'success' -or $run.head_sha -cne '83335d04271840ce1431863df920d30ca7ade45b') { throw 'Unexpected source build' }
+          $artifact = gh api repos/porotypes/mi-streaming/actions/artifacts/16151890086 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $artifact.expired -or $artifact.workflow_run.id -ne 48022969234 -or $artifact.name -cne 'mi-streaming-v0.1.0-windows-x64') { throw 'Unexpected candidate artifact' }
+          gh run download 48022969234 -R porotypes/mi-streaming -n mi-streaming-v0.1.0-windows-x64 -D $env:CANDIDATE
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate download failed' }
+          $expected = @('MiStreaming.exe','MiStreaming-windows-x64.zip','mi-stream-tv-debug.apk')
+          $seen = @()
+          foreach ($line in (Get-Content (Join-Path $env:CANDIDATE 'SHA256SUMS.txt'))) {
+            if ($line -notmatch '^([a-fA-F0-9]{64})  ([A-Za-z0-9._-]+)$') { throw 'Invalid build checksum record' }
+            $sha = $Matches[1]
+            $file = $Matches[2]
+            if ($file -cnotin $expected -or $file -cin $seen) { throw "Unexpected file: $file" }
+            if ((Get-FileHash -LiteralPath (Join-Path $env:CANDIDATE $file)).Hash -ine $sha) { throw "Hash mismatch: $file" }
+            $seen += $file
           }
-      - name: Build release binaries and run tests
-        run: |
-          & ./scripts/build.ps1
-          # Restore the checked-in lock before final dependency-license verification and packaging.
-          & git restore -- desktop-ui/package-lock.json
-          if ($LASTEXITCODE -ne 0) { throw 'Could not restore lockfile' }
-          & ./scripts/collect-licenses.ps1
-          & git diff --exit-code
-          if ($LASTEXITCODE -ne 0) { throw 'Unexpected tracked source change' }
-      - name: Verify Windows host and Android package
-        run: |
-          & ./artifacts/mi-stream-host.exe --help
-          if ($LASTEXITCODE -ne 0) { throw 'Host executable failed to start' }
-          & "$env:ANDROID_HOME/build-tools/35.0.0/apksigner.bat" verify --min-sdk-version 29 --print-certs ./artifacts/mi-stream-tv-debug.apk
-          if ($LASTEXITCODE -ne 0) { throw 'TV APK failed signature checks' }
-      - name: Build portable packages and verify their integrity
-        run: |
-          & ./scripts/setup-ffmpeg.ps1
-          & ./scripts/package.ps1 -Zip
-          & python ./scripts/verify-package.py ./artifacts/MiStreaming-windows-x64.zip
-          if ($LASTEXITCODE -ne 0) { throw 'ZIP failed integrity check' }
-          $manifest = Get-Content ./artifacts/single-file-manifest.json -Raw | ConvertFrom-Json
-          $exe = Get-Item ./artifacts/MiStreaming.exe
-          if ($manifest.size -ne $exe.Length -or $manifest.sha256 -ine (Get-FileHash $exe).Hash) {
-            throw 'Single-file package failed integrity check'
-          }
-          $out = New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP 'mi-streaming-release')
-          $apkHash = (Get-FileHash ./artifacts/mi-stream-tv-debug.apk).Hash
-          $packagedApkHash = (Get-FileHash ./artifacts/MiStreaming/artifacts/mi-stream-tv-debug.apk).Hash
-          if ($apkHash -ine $packagedApkHash) { throw 'TV APK differs from packaged copy' }
-          Copy-Item ./artifacts/MiStreaming.exe, ./artifacts/MiStreaming-windows-x64.zip, ./artifacts/mi-stream-tv-debug.apk $out
-          Get-ChildItem -LiteralPath $out -File | Sort-Object Name | ForEach-Object {
-            "$((Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant())  $($_.Name)"
-          } | Set-Content (Join-Path $out 'SHA256SUMS.txt') -Encoding ascii
-          "MI_RELEASE_OUT=$($out.FullName)" >> $env:GITHUB_ENV
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+          if ($seen.Count -ne $expected.Count) { throw 'Candidate asset missing' }
+      - name: Retain the original single-file EXE
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: mi-streaming-v0.1.0-windows-x64
-          path: ${{ env.MI_RELEASE_OUT }}
+          name: mi-streaming-v0.1.0-preserved-exe
+          path: ${{ env.CANDIDATE }}/MiStreaming.exe
+          retention-days: 30
           compression-level: 0
           if-no-files-found: error
-          retention-days: 2
+      - name: Retain the original ZIP and TV APK
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mi-streaming-v0.1.0-preserved-zip-apk
+          path: |
+            ${{ env.CANDIDATE }}/MiStreaming-windows-x64.zip
+            ${{ env.CANDIDATE }}/mi-stream-tv-debug.apk
+            ${{ env.CANDIDATE }}/SHA256SUMS.txt
+          retention-days: 30
+          compression-level: 0
+          if-no-files-found: error
+      - name: Cold extract, warm reuse and validate portable contents
+        timeout-minutes: 8
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path $env:CANDIDATE 'MiStreaming.exe'
+          $apk = Join-Path $env:CANDIDATE 'mi-stream-tv-debug.apk'
+          $zip = Join-Path $env:CANDIDATE 'MiStreaming-windows-x64.zip'
+          New-Item -ItemType Directory -Force $env:EVIDENCE | Out-Null
+          function Invoke-LauncherCheck([string]$Flag,[string]$Label) {
+            $base = Join-Path $env:EVIDENCE $Label
+            $proc = Start-Process -FilePath $exe -ArgumentList $Flag -PassThru -RedirectStandardOutput "$base.json" -RedirectStandardError "$base.err.txt"
+            if (!$proc.WaitForExit(95000)) { $proc.Kill(); throw "Launcher timeout: $Flag" }
+            $proc.Refresh()
+            if ($proc.ExitCode -ne 0) { throw "Launcher check failed: $Flag exit $($proc.ExitCode)" }
+            Get-Content -LiteralPath "$base.json" -Raw | ConvertFrom-Json -ErrorAction Stop
+          }
+          $info = Invoke-LauncherCheck '--package-info' 'package-info'
+          if ($info.payload_sha256 -notmatch '^[a-fA-F0-9]{64}$' -or $info.file_count -lt 300 -or (Test-Path -LiteralPath $info.cache_directory)) { throw 'Invalid info or nonempty fresh cache' }
+          $cold = Invoke-LauncherCheck '--prepare-only' 'cold-extraction'
+          $warm = Invoke-LauncherCheck '--prepare-only' 'warm-reuse'
+          if (!$cold.ok -or !$warm.ok -or $cold.cache_reused -ne $false -or $warm.cache_reused -ne $true) { throw 'Cold/warm launcher test failed' }
+          foreach ($result in @($cold,$warm)) {
+            if ($result.payload_sha256 -ine $info.payload_sha256 -or $result.cache_directory -ne $info.cache_directory) { throw 'Payload/cache mismatch' }
+          }
+          $cache = $info.cache_directory
+          if ((Get-FileHash (Join-Path $cache 'artifacts/mi-stream-tv-debug.apk')).Hash -ine (Get-FileHash $apk).Hash) { throw 'EXE TV APK differs from standalone APK' }
+          python ./scripts/verify-package.py $zip
+          if ($LASTEXITCODE -ne 0) { throw 'Portable ZIP integrity failed' }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $pkg = [IO.Compression.ZipFile]::OpenRead($zip)
+          try {
+            $entry = $pkg.Entries | Where-Object { $_.FullName.Replace('\','/') -ceq 'MiStreaming/manifest.json' } | Select-Object -First 1
+            if (!$entry) { throw 'Missing portable manifest' }
+            $reader = [IO.StreamReader]::new($entry.Open())
+            try { $manifest = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
+          } finally { $pkg.Dispose() }
+          foreach ($file in $manifest.files) {
+            $local = Join-Path $cache $file.path
+            if ((Get-Item -LiteralPath $local).Length -ne $file.size -or (Get-FileHash -LiteralPath $local).Hash -ine $file.sha256) {
+              throw "EXE and portable package differ: $($file.path)"
+            }
+          }
+          "All $($manifest.files.Count) portable payload files match the EXE cache byte-for-byte." | Tee-Object (Join-Path $env:EVIDENCE 'payload-comparison.txt')
+          "MI_VETTED_CACHE=$cache" >> $env:GITHUB_ENV
+      - name: Record executable signatures APK identity and dependency provenance
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cache = $env:MI_VETTED_CACHE
+          $report = Join-Path $env:EVIDENCE 'provenance.txt'
+          $apk = Join-Path $env:CANDIDATE 'mi-stream-tv-debug.apk'
+          $exe = Join-Path $env:CANDIDATE 'MiStreaming.exe'
+          $hostExe = Join-Path $cache 'mi-stream-host.exe'
+          $desktopExe = Join-Path $cache 'mi-stream-desktop.exe'
+          Get-AuthenticodeSignature -FilePath @($exe,$hostExe,$desktopExe) | Select-Object Path,Status,@{n='signer';e={$_.SignerCertificate.Subject}} | ConvertTo-Json | Set-Content (Join-Path $env:EVIDENCE 'pe-signatures.json')
+          & $hostExe --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'Extracted host could not start' }
+          $sdk = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { $env:ANDROID_SDK_ROOT }
+          $signer = Get-ChildItem "$sdk/build-tools/*/apksigner.bat" | Select-Object -Last 1
+          $analyzer = Get-ChildItem "$sdk/cmdline-tools/*/bin/apkanalyzer.bat" | Select-Object -Last 1
+          if (!$signer -or !$analyzer) { throw 'APK inspection tools missing' }
+          & $signer.FullName verify --min-sdk-version 29 --print-certs $apk | Tee-Object (Join-Path $env:EVIDENCE 'apk-signer.txt')
+          if ($LASTEXITCODE -ne 0) { throw 'APK signature invalid' }
+          foreach ($pair in @(@('application-id','dev.mistream.tv'),@('version-name','0.1.0'),@('version-code','1'))) {
+            $key = $pair[0]
+            $value = (& $analyzer.FullName manifest $key $apk | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0 -or $value -cne $pair[1]) { throw "Unexpected APK $key : $value" }
+            "$key = $value" | Tee-Object -Append $report
+          }
+          foreach ($name in @('ffmpeg','ffprobe')) {
+            $binary = Join-Path $cache "tools/ffmpeg/bin/$name.exe"
+            $ver = & $binary -version
+            if ($LASTEXITCODE -ne 0 -or $ver[0] -notmatch ' version 9[.]0[.]2') { throw "Unexpected $name version" }
+            $ver | Out-File -Append $report
+          }
+          $adb = Join-Path $cache 'tools/adb'
+          $adbInfo = Get-Content (Join-Path $adb 'manifest.json') -Raw | ConvertFrom-Json
+          if (!$adbInfo.version) { throw 'ADB version absent' }
+          foreach ($file in $adbInfo.files) {
+            if ((Get-FileHash (Join-Path $adb $file.name)).Hash -ine $file.sha256) { throw "ADB manifest mismatch: $($file.name)" }
+          }
+          @('tools/adb/NOTICE.txt','tools/adb/source.properties','tools/ffmpeg/LICENSE','tools/ffmpeg/README.txt','THIRD_PARTY.md') | ForEach-Object {
+            $notice = Join-Path $cache $_
+            if (Test-Path $notice -PathType Leaf) {
+              Copy-Item -LiteralPath $notice -Destination (Join-Path $env:EVIDENCE ($_ -replace '/', '-'))
+            } else { "Notice not present: $_" | Tee-Object -Append $report }
+          }
+          $adbInfo | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $env:EVIDENCE 'adb-manifest.json')
+          Get-ChildItem (Join-Path $cache 'tools/webview2') -Recurse -File | Where-Object { $_.Name -match 'license|notice|msedgewebview2[.]exe' } | Select-Object FullName,Length,@{n='version';e={$_.VersionInfo.FileVersion}} | ConvertTo-Json | Set-Content (Join-Path $env:EVIDENCE 'webview-inventory.json')
+      - name: Retain audit evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mi-streaming-v0.1.0-native-evidence
+          path: ${{ env.EVIDENCE }}
+          retention-days: 30
+          if-no-files-found: warn
