@@ -19,13 +19,10 @@ setlocal
 cd /d "%~dp0"
 if not exist "tools\ffmpeg\bin\ffmpeg.exe" goto needs_deps
 if not exist "tools\ffmpeg\bin\ffprobe.exe" goto needs_deps
-if not exist "tools\adb\adb.exe" goto needs_deps
-if not exist "tools\adb\AdbWinApi.dll" goto needs_deps
-if not exist "tools\adb\AdbWinUsbApi.dll" goto needs_deps
 start "" "%~dp0mi-stream-desktop.exe" %*
 exit /b 0
 :needs_deps
-echo Mi Streaming requires FFmpeg and Android Platform-Tools.
+echo Mi Streaming requires ffmpeg.exe and ffprobe.exe in tools\ffmpeg\bin.
 echo See START-HERE.txt for the official downloads and folder layout.
 start "" "%~dp0START-HERE.txt"
 exit /b 2
@@ -38,17 +35,25 @@ GUIDE = """Mi Streaming v0.1.0 | Windows 10/11 x64 便携版
    页面：https://www.gyan.dev/ffmpeg/builds/
    精确 ZIP：https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.0.2-essentials_build.zip
    ZIP SHA-256：60f467265b1e312373dbcd92200c2618a74850f98d3d078e94296bb3fa2047ba
-3. 在 Google 官方页面按其条款下载 Windows SDK Platform-Tools。
-   将解出的 platform-tools 整个目录放到 MiStreaming/tools/adb，应有 adb.exe 和两个 AdbWin*.dll。
-   https://developer.android.com/tools/releases/platform-tools/
-4. 如果电脑没有 Microsoft Edge WebView2 Evergreen Runtime，从 Microsoft 官方安装 x64 版。
+3. 如果电脑没有 Microsoft Edge WebView2 Evergreen Runtime，从 Microsoft 官方安装 x64 版。
    https://developer.microsoft.com/microsoft-edge/webview2/
-5. 双击 start.cmd。电视启用网络 ADB 调试，填写电视局域网 IP，并按电视提示授权此电脑。
-   如需手动安装，APK 在 artifacts/mi-stream-tv-debug.apk。它使用 Android 调试签名，
-   不能保证覆盖不同签名的旧包，不要为升级而自动卸载旧包。
+4. 双击 start.cmd 打开电脑端。根据电视的安装方式选择一条路线：
+
+  · 手动安装 / 配对：不需要 ADB。用 U 盘等电视支持的方式安装
+    artifacts/mi-stream-tv-debug.apk，打开电视端，填写电脑的局域网地址、串流端口和配对口令。
+    如果电视已装好接收端，可跳过安装。电视与电脑需在同一局域网。
+  · 电脑端自动安装 / 启动：需要 Android SDK Platform-Tools 和电视网络 ADB 调试。
+    从 https://developer.android.com/tools/releases/platform-tools/ 下载官方 Windows 包。
+    将解出的 platform-tools 整个目录放到 MiStreaming/tools/adb，应有 adb.exe 和两个
+    AdbWin*.dll。已安装 Android SDK 也可使用其中的 platform-tools。填写电视的局域网
+    IP，并按电视提示授权电脑。如果自动操作报告缺少 ADB，按这里安装，或改用手动路线。
+
+电视 APK 使用 Android 调试签名，不能保证覆盖不同签名的旧包，不要为升级而自动卸载旧包。
 
 这份下载不分发 FFmpeg、Google Platform-Tools 或 WebView2 二进制。
 原项目资料可能描述内置依赖的开发包；请以本页的发行版布局为准。
+请使用 Release 的 SHA256SUMS.txt 核对下载文件。仓库的 scripts/verify-package.py
+适用于内置依赖的构建 ZIP，不用于这份外置依赖的便携版。
 构建来源：SOURCE_COMMIT。项目 Windows 可执行文件未附带发行者签名；请核对 Release 的 SHA-256。
 """
 def sha(data):
