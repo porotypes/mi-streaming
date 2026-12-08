@@ -39,58 +39,17 @@ jobs:
           $old = [IO.File]::ReadAllText($lock)
           $new = $old.Replace('https://registry.npmmirror.com/', 'https://registry.npmjs.org/')
           [IO.File]::WriteAllText($lock, $new, [Text.UTF8Encoding]::new($false))
-      - name: Preserve exact upstream license bytes on Windows
+      - name: Preserve exact upstream notice bytes on Windows
         run: |
-          # Windows checkout may translate LF to CRLF. Restore the byte-exact
-          # license notices from the pinned index before the provenance gate.
+          # The Windows checkout may translate LF to CRLF. Restore the exact
+          # bytes from the pinned index; keep the provenance check intact.
           $notices = @(git ls-files 'scripts/third-party-licenses/*.LICENSE')
           if ($LASTEXITCODE -ne 0 -or !$notices.Count) { throw 'Pinned notices not found' }
           & git -c core.autocrlf=false -c core.eol=lf checkout-index --force -- @notices
           if ($LASTEXITCODE -ne 0) { throw 'Could not restore pinned notice bytes' }
           foreach ($notice in $notices) {
-            $expected = (Get-Content -LiteralPath ($notice -replace '\.LICENSE
-        run: |
-          & ./scripts/build.ps1
-          # Restore the checked-in lock before final dependency-license verification and packaging.
-          & git restore -- desktop-ui/package-lock.json
-          if ($LASTEXITCODE -ne 0) { throw 'Could not restore lockfile' }
-          & ./scripts/collect-licenses.ps1
-          & git diff --exit-code
-          if ($LASTEXITCODE -ne 0) { throw 'Unexpected tracked source change' }
-      - name: Verify Windows host and Android package
-        run: |
-          & ./artifacts/mi-stream-host.exe --help
-          if ($LASTEXITCODE -ne 0) { throw 'Host executable failed to start' }
-          & "$env:ANDROID_HOME/build-tools/35.0.0/apksigner.bat" verify --min-sdk-version 29 --print-certs ./artifacts/mi-stream-tv-debug.apk
-          if ($LASTEXITCODE -ne 0) { throw 'TV APK failed signature checks' }
-      - name: Build portable packages and verify their integrity
-        run: |
-          & ./scripts/setup-ffmpeg.ps1
-          & ./scripts/package.ps1 -Zip
-          & python ./scripts/verify-package.py ./artifacts/MiStreaming-windows-x64.zip
-          if ($LASTEXITCODE -ne 0) { throw 'ZIP failed integrity check' }
-          $manifest = Get-Content ./artifacts/single-file-manifest.json -Raw | ConvertFrom-Json
-          $exe = Get-Item ./artifacts/MiStreaming.exe
-          if ($manifest.size -ne $exe.Length -or $manifest.sha256 -ine (Get-FileHash $exe).Hash) {
-            throw 'Single-file package failed integrity check'
-          }
-          $out = New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP 'mi-streaming-release')
-          $apkHash = (Get-FileHash ./artifacts/mi-stream-tv-debug.apk).Hash
-          $packagedApkHash = (Get-FileHash ./artifacts/MiStreaming/artifacts/mi-stream-tv-debug.apk).Hash
-          if ($apkHash -ine $packagedApkHash) { throw 'TV APK differs from packaged copy' }
-          Copy-Item ./artifacts/MiStreaming.exe, ./artifacts/MiStreaming-windows-x64.zip, ./artifacts/mi-stream-tv-debug.apk $out
-          Get-ChildItem -LiteralPath $out -File | Sort-Object Name | ForEach-Object {
-            "$((Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant())  $($_.Name)"
-          } | Set-Content (Join-Path $out 'SHA256SUMS.txt') -Encoding ascii
-          "MI_RELEASE_OUT=$($out.FullName)" >> $env:GITHUB_ENV
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: mi-streaming-v0.1.0-windows-x64
-          path: ${{ env.MI_RELEASE_OUT }}
-          compression-level: 0
-          if-no-files-found: error
-          retention-days: 2
-, '.source.json') -Raw | ConvertFrom-Json).notice_sha256
+            $evidence = [IO.Path]::ChangeExtension($notice, 'source.json')
+            $expected = (Get-Content -LiteralPath $evidence -Raw | ConvertFrom-Json).notice_sha256
             if ($expected -ine (Get-FileHash -LiteralPath $notice -Algorithm SHA256).Hash) { throw "Pinned notice bytes do not match provenance: $notice" }
           }
       - name: Build release binaries and run tests
